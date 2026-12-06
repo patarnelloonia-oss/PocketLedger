@@ -14,6 +14,7 @@ import com.example.pocketledger.data.pro.ProConfig
 import com.example.pocketledger.data.pro.ProEntitlementManager
 import com.example.pocketledger.data.pro.ProState
 import com.example.pocketledger.data.pro.QuotaConsumeResult
+import com.example.pocketledger.data.pro.WechatPaymentInfo
 import com.example.pocketledger.data.repository.LedgerRepository
 import com.example.pocketledger.util.CsvExporter
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -326,6 +327,9 @@ class LedgerViewModel(
             onResult(result)
         }
     }
+
+    suspend fun fetchWechatPaymentInfo(): WechatPaymentInfo =
+        proEntitlementManager.fetchWechatPaymentInfo()
 
     fun deleteTransaction(transaction: Transaction) {
         viewModelScope.launch {

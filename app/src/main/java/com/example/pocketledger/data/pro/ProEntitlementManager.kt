@@ -2,8 +2,11 @@ package com.example.pocketledger.data.pro
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +45,15 @@ sealed interface QuotaConsumeResult {
     data class QuotaExceeded(val message: String, val cloudUsedCount: Int) : QuotaConsumeResult
     data class NetworkError(val message: String) : QuotaConsumeResult
 }
+
+data class WechatPaymentInfo(
+    val hasWechatQr: Boolean = false,
+    val qrBitmap: ImageBitmap? = null,
+    val priceText: String = "¥19.9 永久买断无限记账",
+    val noteText: String = "微信扫码付款后，联系管理员获取专属激活码",
+    val updatedAtMillis: Long = 0L,
+    val errorMessage: String? = null
+)
 
 class ProEntitlementManager(context: Context) {
     private val appContext = context.applicationContext
@@ -205,6 +217,83 @@ class ProEntitlementManager(context: Context) {
         QuotaConsumeResult.NetworkError(
             response.errorMessage ?: "联网核验额度失败，请检查网络连接后重试"
         )
+    }
+
+    suspend fun fetchWechatPaymentInfo(): WechatPaymentInfo = withContext(Dispatchers.IO) {
+        val baseUrl = ProConfig.LICENSE_SERVER_BASE_URL.trimEnd('/')
+        runCatching {
+            val configUrl = URL("$baseUrl/api/payment/config?t=${System.currentTimeMillis()}")
+            val configConn = (configUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = configConn.responseCode
+            val configText = (if (code in 200..299) configConn.inputStream else configConn.errorStream)
+                ?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+                .orEmpty()
+            configConn.disconnect()
+
+            val json = JSONObject(configText)
+            if (code !in 200..299 || !json.optBoolean("ok", false)) {
+                return@withContext WechatPaymentInfo(
+                    errorMessage = json.optString("error").ifBlank { "获取收款信息失败（$code）" }
+                )
+            }
+
+            val hasQr = json.optBoolean("hasWechatQr", false)
+            val priceText = json.optString("priceText", "¥19.9 永久买断无限记账")
+            val noteText = json.optString("noteText", "微信扫码付款后，联系管理员获取专属激活码")
+            val updatedAt = json.optLong("updatedAt", 0L)
+
+            if (!hasQr) {
+                return@withContext WechatPaymentInfo(
+                    hasWechatQr = false,
+                    priceText = priceText,
+                    noteText = noteText,
+                    updatedAtMillis = updatedAt,
+                    errorMessage = "管理员暂未上传今日微信收款码，请稍后刷新重试"
+                )
+            }
+
+            val qrUrl = URL("$baseUrl/api/payment/wechat-qr?t=${System.currentTimeMillis()}")
+            val qrConn = (qrUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+            }
+            val qrCode = qrConn.responseCode
+            val bytes = if (qrCode in 200..299) {
+                qrConn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+            qrConn.disconnect()
+
+            val bitmap = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
+            if (bitmap == null) {
+                WechatPaymentInfo(
+                    hasWechatQr = false,
+                    priceText = priceText,
+                    noteText = noteText,
+                    updatedAtMillis = updatedAt,
+                    errorMessage = "收款码图片加载失败，请点击刷新重试"
+                )
+            } else {
+                WechatPaymentInfo(
+                    hasWechatQr = true,
+                    qrBitmap = bitmap,
+                    priceText = priceText,
+                    noteText = noteText,
+                    updatedAtMillis = updatedAt
+                )
+            }
+        }.getOrElse { e ->
+            WechatPaymentInfo(
+                errorMessage = "加载收款码失败：${e.localizedMessage ?: "请检查网络后重试"}"
+            )
+        }
     }
 
     suspend fun activateCode(rawCode: String): ActivationResult = withContext(Dispatchers.IO) {

@@ -290,6 +290,7 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                 showProSheet = false
                 proWarningMessage = null
             },
+            onFetchWechatPayment = viewModel::fetchWechatPaymentInfo,
             onActivateCode = { code, onResult ->
                 viewModel.activateProCode(code) { result ->
                     if (result is ActivationResult.Success) {

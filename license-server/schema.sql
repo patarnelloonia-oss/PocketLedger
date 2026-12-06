@@ -26,5 +26,11 @@ CREATE TABLE IF NOT EXISTS device_usage (
   PRIMARY KEY (device_id, year_month)
 );
 
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_license_status ON license_codes(status);
 CREATE INDEX IF NOT EXISTS idx_license_created_at ON license_codes(created_at DESC);

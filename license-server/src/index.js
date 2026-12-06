@@ -1,14 +1,30 @@
 const ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const FREE_MONTHLY_LIMIT = 20;
 
+const SETTING_WECHAT_QR_DATA = "wechat_qr_base64";
+const SETTING_WECHAT_QR_MIME = "wechat_qr_mime";
+const SETTING_WECHAT_QR_NOTE = "wechat_qr_note";
+const SETTING_WECHAT_PRICE = "wechat_price_text";
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=UTF-8",
+      "Cache-Control": "no-store",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    },
+  });
+}
+
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=UTF-8",
+      "Cache-Control": "no-store",
     },
   });
 }
@@ -53,6 +69,32 @@ function isValidYearMonth(ym) {
   return typeof ym === "string" && /^\d{4}-\d{2}$/.test(ym);
 }
 
+function base64ToUint8Array(base64) {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function getSetting(env, key) {
+  return env.DB.prepare("SELECT value, updated_at FROM app_settings WHERE key = ?")
+    .bind(key)
+    .first();
+}
+
+async function setSetting(env, key, value, now = Date.now()) {
+  await env.DB.prepare(
+    `INSERT INTO app_settings (key, value, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  )
+    .bind(key, value, now)
+    .run();
+}
+
 async function upsertAndResolveDevice(env, deviceId) {
   const now = Date.now();
   await env.DB.prepare(
@@ -69,7 +111,6 @@ async function upsertAndResolveDevice(env, deviceId) {
     .bind(deviceId)
     .first();
 
-  // 检查是否有关联激活码被管理员作废
   if (device?.is_pro && device?.activated_code) {
     const codeRow = await env.DB.prepare(
       "SELECT status, plan FROM license_codes WHERE code = ?"
@@ -98,6 +139,267 @@ async function upsertAndResolveDevice(env, deviceId) {
   };
 }
 
+function renderAdminHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>轻记账 · 收款码与激活码管理后台</title>
+  <style>
+    :root { --primary: #0f766e; --bg: #f4f7f8; --card: #ffffff; --text: #0f172a; --muted: #64748b; --danger: #dc2626; --ok: #059669; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px; }
+    .wrap { max-width: 760px; margin: 0 auto; display: grid; gap: 18px; }
+    .card { background: var(--card); border-radius: 16px; padding: 20px; box-shadow: 0 2px 12px rgba(15,23,42,.06); }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 17px; }
+    p.sub { margin: 0; color: var(--muted); font-size: 13px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+    input[type="text"], input[type="password"], input[type="number"], textarea {
+      width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 10px; font-size: 14px;
+    }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button {
+      background: var(--primary); color: #fff; border: 0; border-radius: 10px;
+      padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    button.secondary { background: #e2e8f0; color: #0f172a; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.ok { background: #d1fae5; color: #065f46; }
+    .badge.warn { background: #fef3c7; color: #92400e; }
+    .badge.err { background: #fee2e2; color: #991b1b; }
+    .preview-box { margin-top: 12px; text-align: center; padding: 16px; border: 1px dashed #cbd5e1; border-radius: 12px; background: #f8fafc; }
+    .preview-box img { max-width: 240px; max-height: 240px; border-radius: 10px; border: 1px solid #e2e8f0; }
+    .msg { margin-top: 10px; font-size: 13px; font-weight: 500; }
+    .msg.ok { color: var(--ok); }
+    .msg.err { color: var(--danger); }
+    textarea.codes { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 110px; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>轻记账 · 管理后台</h1>
+      <p class="sub">每 24 小时在这里替换最新微信收款码，App 客户端会实时同步最新二维码。</p>
+      <label for="secret">管理员密钥（ADMIN_SECRET）</label>
+      <div class="row">
+        <input id="secret" type="password" placeholder="粘贴 .admin-secret.txt 中的密钥" style="flex:1" />
+        <button onclick="saveSecret()">保存密钥</button>
+      </div>
+      <div id="secretMsg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2>微信收款码管理（24 小时更新）</h2>
+        <span id="qrStatusBadge" class="badge warn">加载中...</span>
+      </div>
+      <div class="preview-box" id="qrPreview">暂无已上传的收款码</div>
+
+      <label for="qrFile">选择新收款码图片（PNG / JPG，自动压缩上传）</label>
+      <input id="qrFile" type="file" accept="image/*" />
+
+      <label for="priceText">价格展示文案（显示在 App 微信收款页）</label>
+      <input id="priceText" type="text" placeholder="例如：¥19.9 永久买断无限记账" />
+
+      <label for="noteText">付款后提示说明（显示在二维码下方）</label>
+      <input id="noteText" type="text" placeholder="例如：扫码付款后联系客服/微信号 xxx 获取激活码" />
+
+      <div class="row" style="margin-top:14px">
+        <button id="uploadBtn" onclick="uploadQr()">上传并立即生效</button>
+        <button class="secondary" onclick="loadCurrentQr()">刷新当前收款码</button>
+      </div>
+      <div id="qrMsg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>批量生成激活码</h2>
+      <div class="row">
+        <div style="flex:1;min-width:120px">
+          <label for="genCount">生成数量</label>
+          <input id="genCount" type="number" min="1" max="200" value="10" />
+        </div>
+        <div style="flex:2;min-width:200px">
+          <label for="genNote">批次备注</label>
+          <input id="genNote" type="text" placeholder="例如：微信收款发货" />
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button onclick="generateCodes()">生成激活码（每个限激活一次）</button>
+      </div>
+      <textarea id="codesOut" class="codes" readonly placeholder="生成的激活码会显示在这里，每行一个..."></textarea>
+      <div id="genMsg" class="msg"></div>
+    </div>
+  </div>
+
+<script>
+const secretInput = document.getElementById("secret");
+secretInput.value = localStorage.getItem("pl_admin_secret") || "";
+
+function saveSecret() {
+  localStorage.setItem("pl_admin_secret", secretInput.value.trim());
+  const el = document.getElementById("secretMsg");
+  el.className = "msg ok";
+  el.textContent = "密钥已保存在当前浏览器本地。";
+}
+
+function getAuthHeaders() {
+  const s = secretInput.value.trim();
+  return { "Authorization": "Bearer " + s, "Content-Type": "application/json" };
+}
+
+async function loadCurrentQr() {
+  const badge = document.getElementById("qrStatusBadge");
+  const box = document.getElementById("qrPreview");
+  try {
+    const res = await fetch("/api/payment/config?t=" + Date.now());
+    const data = await res.json();
+    document.getElementById("priceText").value = data.priceText || "¥19.9 永久买断 Pro";
+    document.getElementById("noteText").value = data.noteText || "请使用微信扫码付款，付款后联系客服获取激活码";
+
+    if (!data.hasWechatQr) {
+      badge.className = "badge warn";
+      badge.textContent = "未上传收款码";
+      box.innerHTML = "尚未上传微信收款码，请在下方选择图片上传";
+      return;
+    }
+
+    const updatedAt = Number(data.updatedAt || 0);
+    const hoursAgo = (Date.now() - updatedAt) / 3600000;
+    const remainHours = Math.max(0, 24 - hoursAgo);
+    const timeStr = new Date(updatedAt).toLocaleString("zh-CN");
+
+    if (hoursAgo >= 24) {
+      badge.className = "badge err";
+      badge.textContent = "已超过 24 小时，请立即替换！";
+    } else if (remainHours <= 3) {
+      badge.className = "badge warn";
+      badge.textContent = "即将过期（剩余约 " + remainHours.toFixed(1) + " 小时）";
+    } else {
+      badge.className = "badge ok";
+      badge.textContent = "有效中（剩余约 " + remainHours.toFixed(1) + " 小时）";
+    }
+
+    box.innerHTML = '<img src="/api/payment/wechat-qr?t=' + Date.now() + '" alt="微信收款码" />' +
+      '<div style="margin-top:8px;font-size:12px;color:#64748b">上次更新：' + timeStr + '</div>';
+  } catch (e) {
+    badge.className = "badge err";
+    badge.textContent = "加载失败";
+  }
+}
+
+function compressImageToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 720;
+        let w = img.width, h = img.height;
+        if (w > maxSide || h > maxSide) {
+          if (w >= h) { h = Math.round(h * maxSide / w); w = maxSide; }
+          else { w = Math.round(w * maxSide / h); h = maxSide; }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+        resolve({ mime: "image/jpeg", base64: dataUrl.split(",")[1] });
+      };
+      img.onerror = () => reject(new Error("图片解析失败"));
+      img.src = reader.result;
+    };
+    reader.onerror = () => reject(new Error("文件读取失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadQr() {
+  const msg = document.getElementById("qrMsg");
+  const btn = document.getElementById("uploadBtn");
+  const file = document.getElementById("qrFile").files[0];
+  const priceText = document.getElementById("priceText").value.trim();
+  const noteText = document.getElementById("noteText").value.trim();
+
+  if (!secretInput.value.trim()) {
+    msg.className = "msg err";
+    msg.textContent = "请先在上方填写管理员密钥（ADMIN_SECRET）";
+    return;
+  }
+
+  btn.disabled = true;
+  msg.className = "msg";
+  msg.textContent = "正在上传...";
+
+  try {
+    let payload = { priceText, noteText };
+    if (file) {
+      const compressed = await compressImageToBase64(file);
+      payload.imageBase64 = compressed.base64;
+      payload.mimeType = compressed.mime;
+    }
+
+    const res = await fetch("/api/admin/payment/wechat-qr", {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || ("上传失败: " + res.status));
+    }
+    msg.className = "msg ok";
+    msg.textContent = "更新成功！App 端现在已经同步最新微信收款码。";
+    document.getElementById("qrFile").value = "";
+    await loadCurrentQr();
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function generateCodes() {
+  const msg = document.getElementById("genMsg");
+  const out = document.getElementById("codesOut");
+  if (!secretInput.value.trim()) {
+    msg.className = "msg err";
+    msg.textContent = "请先填写管理员密钥";
+    return;
+  }
+  msg.className = "msg";
+  msg.textContent = "正在生成...";
+  try {
+    const count = Number(document.getElementById("genCount").value || 10);
+    const note = document.getElementById("genNote").value.trim();
+    const res = await fetch("/api/admin/generate", {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ count, note }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || "生成失败");
+    out.value = data.plainText;
+    msg.className = "msg ok";
+    msg.textContent = "成功生成 " + data.count + " 个一次性激活码！";
+  } catch (e) {
+    msg.className = "msg err";
+    msg.textContent = e.message;
+  }
+}
+
+loadCurrentQr();
+</script>
+</body>
+</html>`;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -108,12 +410,83 @@ export default {
     const path = url.pathname;
 
     try {
+      // 0. 网页管理后台：GET /admin
+      if (request.method === "GET" && (path === "/admin" || path === "/admin/")) {
+        return htmlResponse(renderAdminHtml());
+      }
+
       // 1. 健康检查
       if (request.method === "GET" && path === "/health") {
         return jsonResponse({ ok: true, service: "pocketledger-license" });
       }
 
-      // 2. 启动联网校验设备序列号与当月云端额度：POST /api/device/check
+      // 2. 获取收款方式配置（App 读取最新收款码状态与说明）：GET /api/payment/config
+      if (request.method === "GET" && path === "/api/payment/config") {
+        const qrRow = await getSetting(env, SETTING_WECHAT_QR_DATA);
+        const noteRow = await getSetting(env, SETTING_WECHAT_QR_NOTE);
+        const priceRow = await getSetting(env, SETTING_WECHAT_PRICE);
+        const hasWechatQr = Boolean(qrRow?.value);
+        const updatedAt = qrRow?.updated_at ? Number(qrRow.updated_at) : 0;
+
+        return jsonResponse({
+          ok: true,
+          hasWechatQr,
+          wechatQrUrl: hasWechatQr ? `${url.origin}/api/payment/wechat-qr?v=${updatedAt}` : null,
+          updatedAt,
+          priceText: priceRow?.value || "¥19.9 永久买断无限记账",
+          noteText: noteRow?.value || "微信扫码付款后，联系管理员获取专属激活码",
+        });
+      }
+
+      // 3. 获取最新微信收款码图片流：GET /api/payment/wechat-qr
+      if (request.method === "GET" && path === "/api/payment/wechat-qr") {
+        const qrRow = await getSetting(env, SETTING_WECHAT_QR_DATA);
+        const mimeRow = await getSetting(env, SETTING_WECHAT_QR_MIME);
+        if (!qrRow?.value) {
+          return jsonResponse({ ok: false, error: "管理员尚未上传微信收款码" }, 404);
+        }
+        const bytes = base64ToUint8Array(qrRow.value);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": mimeRow?.value || "image/jpeg",
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      }
+
+      // 4. 管理员上传/替换微信收款码（每 24 小时更新）：POST /api/admin/payment/wechat-qr
+      if (request.method === "POST" && path === "/api/admin/payment/wechat-qr") {
+        if (!isAdminAuthorized(request, env)) {
+          return jsonResponse({ ok: false, error: "管理员密钥不正确" }, 401);
+        }
+
+        const body = await request.json().catch(() => null);
+        const imageBase64 = (body?.imageBase64 || "").trim();
+        const mimeType = (body?.mimeType || "image/jpeg").trim();
+        const priceText = (body?.priceText || "").trim();
+        const noteText = (body?.noteText || "").trim();
+        const now = Date.now();
+
+        if (imageBase64) {
+          if (imageBase64.length > 900_000) {
+            return jsonResponse({ ok: false, error: "图片过大，请上传小于 600KB 的收款码" }, 400);
+          }
+          await setSetting(env, SETTING_WECHAT_QR_DATA, imageBase64, now);
+          await setSetting(env, SETTING_WECHAT_QR_MIME, mimeType, now);
+        }
+        if (priceText) {
+          await setSetting(env, SETTING_WECHAT_PRICE, priceText.slice(0, 80), now);
+        }
+        if (noteText) {
+          await setSetting(env, SETTING_WECHAT_QR_NOTE, noteText.slice(0, 200), now);
+        }
+
+        return jsonResponse({ ok: true, updatedAt: now });
+      }
+
+      // 5. 启动联网校验设备序列号与当月云端额度：POST /api/device/check
       if (request.method === "POST" && path === "/api/device/check") {
         const body = await request.json().catch(() => null);
         const deviceId = (body?.deviceId || "").trim();
@@ -145,7 +518,7 @@ export default {
         });
       }
 
-      // 3. 记账扣减云端月度额度（防卸载重装/删账刷次数）：POST /api/device/consume
+      // 6. 记账扣减云端月度额度：POST /api/device/consume
       if (request.method === "POST" && path === "/api/device/consume") {
         const body = await request.json().catch(() => null);
         const deviceId = (body?.deviceId || "").trim();
@@ -212,7 +585,7 @@ export default {
         });
       }
 
-      // 4. 客户端激活接口（严格一次性核销并永久绑定设备）：POST /api/activate
+      // 7. 客户端激活接口：POST /api/activate
       if (request.method === "POST" && path === "/api/activate") {
         const body = await request.json().catch(() => null);
         const code = (body?.code || "").trim().toUpperCase();
@@ -282,7 +655,7 @@ export default {
         });
       }
 
-      // 5. 客户端复验接口：POST /api/verify
+      // 8. 客户端复验接口：POST /api/verify
       if (request.method === "POST" && path === "/api/verify") {
         const body = await request.json().catch(() => null);
         const code = (body?.code || "").trim().toUpperCase();
@@ -307,7 +680,7 @@ export default {
         return jsonResponse({ ok: true, valid, plan: row.plan });
       }
 
-      // 6. 管理员批量生成激活码：POST /api/admin/generate
+      // 9. 管理员批量生成激活码：POST /api/admin/generate
       if (request.method === "POST" && path === "/api/admin/generate") {
         if (!isAdminAuthorized(request, env)) {
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
@@ -341,7 +714,7 @@ export default {
         });
       }
 
-      // 7. 管理员查看激活码列表：GET /api/admin/list
+      // 10. 管理员查看激活码列表：GET /api/admin/list
       if (request.method === "GET" && path === "/api/admin/list") {
         if (!isAdminAuthorized(request, env)) {
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
@@ -357,7 +730,7 @@ export default {
         return jsonResponse({ ok: true, items: results });
       }
 
-      // 8. 管理员作废激活码（同时取消对应设备 Pro 权益）：POST /api/admin/revoke
+      // 11. 管理员作废激活码：POST /api/admin/revoke
       if (request.method === "POST" && path === "/api/admin/revoke") {
         if (!isAdminAuthorized(request, env)) {
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
