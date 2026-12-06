@@ -1,0 +1,227 @@
+package com.example.pocketledger.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.PieChart
+import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.pocketledger.data.model.TransactionWithCategory
+import com.example.pocketledger.ui.components.TransactionEditorSheet
+import com.example.pocketledger.ui.screens.BudgetScreen
+import com.example.pocketledger.ui.screens.HomeScreen
+import com.example.pocketledger.ui.screens.SettingsScreen
+import com.example.pocketledger.ui.screens.StatsScreen
+import com.example.pocketledger.ui.viewmodel.LedgerViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private enum class LedgerTab(val label: String, val icon: ImageVector) {
+    HOME("明细", Icons.Rounded.ReceiptLong),
+    STATS("统计", Icons.Rounded.PieChart),
+    BUDGET("预算", Icons.Rounded.AccountBalanceWallet),
+    SETTINGS("设置", Icons.Rounded.Settings)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PocketLedgerRoot(viewModel: LedgerViewModel) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var currentTab by remember { mutableStateOf(LedgerTab.HOME) }
+    var showEditorSheet by remember { mutableStateOf(false) }
+    var editingItem by remember { mutableStateOf<TransactionWithCategory?>(null) }
+    var pendingCsvContent by remember { mutableStateOf<String?>(null) }
+
+    val createCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        val content = pendingCsvContent
+        pendingCsvContent = null
+        if (uri != null && content != null) {
+            scope.launch {
+                val success = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(content.toByteArray(Charsets.UTF_8))
+                        } ?: error("无法打开输出流")
+                    }.isSuccess
+                }
+                snackbarHostState.showSnackbar(
+                    if (success) "CSV 账单导出成功" else "导出失败，请重试"
+                )
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(
+                title = {
+                    Text(
+                        text = when (currentTab) {
+                            LedgerTab.HOME -> "轻记账"
+                            LedgerTab.STATS -> "收支统计"
+                            LedgerTab.BUDGET -> "预算管理"
+                            LedgerTab.SETTINGS -> "更多设置"
+                        },
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                }
+            )
+        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        floatingActionButton = {
+            if (currentTab != LedgerTab.SETTINGS) {
+                FloatingActionButton(
+                    onClick = {
+                        editingItem = null
+                        showEditorSheet = true
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "记一笔")
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar {
+                LedgerTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = { currentTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(modifier = Modifier.padding(innerPadding)) {
+            when (currentTab) {
+                LedgerTab.HOME -> HomeScreen(
+                    uiState = uiState,
+                    onPreviousMonth = viewModel::previousMonth,
+                    onNextMonth = viewModel::nextMonth,
+                    onSearchQueryChange = viewModel::updateSearchQuery,
+                    onTypeFilterChange = viewModel::updateTypeFilter,
+                    onEditTransaction = { item ->
+                        editingItem = item
+                        showEditorSheet = true
+                    },
+                    onSeedSampleData = {
+                        viewModel.seedSampleData()
+                        scope.launch { snackbarHostState.showSnackbar("已生成本月演示账单与预算") }
+                    }
+                )
+
+                LedgerTab.STATS -> StatsScreen(
+                    uiState = uiState,
+                    onPreviousMonth = viewModel::previousMonth,
+                    onNextMonth = viewModel::nextMonth,
+                    onStatsTypeChange = viewModel::updateStatsType
+                )
+
+                LedgerTab.BUDGET -> BudgetScreen(
+                    uiState = uiState,
+                    onPreviousMonth = viewModel::previousMonth,
+                    onNextMonth = viewModel::nextMonth,
+                    onSaveBudget = { categoryId, limitCents ->
+                        viewModel.saveBudget(categoryId, limitCents)
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                if (limitCents > 0L) "预算已更新" else "预算已取消"
+                            )
+                        }
+                    }
+                )
+
+                LedgerTab.SETTINGS -> SettingsScreen(
+                    uiState = uiState,
+                    onExportMonthCsv = {
+                        viewModel.generateCsv(onlyCurrentMonth = true) { csv ->
+                            pendingCsvContent = csv
+                            createCsvLauncher.launch("pocket_ledger_${uiState.selectedMonth}.csv")
+                        }
+                    },
+                    onExportAllCsv = {
+                        viewModel.generateCsv(onlyCurrentMonth = false) { csv ->
+                            pendingCsvContent = csv
+                            createCsvLauncher.launch("pocket_ledger_all.csv")
+                        }
+                    },
+                    onAddCategory = { name, type, iconKey, colorHex ->
+                        viewModel.addCategory(name, type, iconKey, colorHex)
+                        scope.launch { snackbarHostState.showSnackbar("已添加分类「$name」") }
+                    },
+                    onDeleteCategory = { cat ->
+                        viewModel.deleteCategory(cat) { deleted ->
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (deleted) "已删除分类「${cat.name}」"
+                                    else "分类「${cat.name}」下仍有账单记录，无法删除"
+                                )
+                            }
+                        }
+                    },
+                    onSeedSampleData = {
+                        viewModel.seedSampleData()
+                        scope.launch { snackbarHostState.showSnackbar("已生成当月演示账单") }
+                    },
+                    onClearAllData = {
+                        viewModel.clearAllData()
+                        scope.launch { snackbarHostState.showSnackbar("已清空所有账单与预算") }
+                    }
+                )
+            }
+        }
+    }
+
+    if (showEditorSheet) {
+        TransactionEditorSheet(
+            categories = uiState.categories,
+            editingItem = editingItem,
+            onDismiss = {
+                showEditorSheet = false
+                editingItem = null
+            },
+            onSave = { editingTx, amountCents, type, categoryId, note, date ->
+                viewModel.saveTransaction(editingTx, amountCents, type, categoryId, note, date)
+            },
+            onDelete = { tx ->
+                viewModel.deleteTransaction(tx)
+                scope.launch { snackbarHostState.showSnackbar("账单已删除") }
+            }
+        )
+    }
+}

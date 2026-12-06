@@ -1,0 +1,321 @@
+package com.example.pocketledger.ui.viewmodel
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.pocketledger.data.model.Budget
+import com.example.pocketledger.data.model.Category
+import com.example.pocketledger.data.model.Transaction
+import com.example.pocketledger.data.model.TransactionType
+import com.example.pocketledger.data.model.TransactionWithCategory
+import com.example.pocketledger.data.repository.LedgerRepository
+import com.example.pocketledger.util.CsvExporter
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.YearMonth
+
+data class DayTransactionGroup(
+    val date: LocalDate,
+    val items: List<TransactionWithCategory>,
+    val dayExpenseCents: Long,
+    val dayIncomeCents: Long
+)
+
+data class CategoryStat(
+    val category: Category,
+    val totalCents: Long,
+    val percentage: Float,
+    val count: Int
+)
+
+data class DailyAmount(
+    val dayOfMonth: Int,
+    val amountCents: Long
+)
+
+data class LedgerUiState(
+    val selectedMonth: YearMonth = YearMonth.now(),
+    val categories: List<Category> = emptyList(),
+    val filteredDayGroups: List<DayTransactionGroup> = emptyList(),
+    val monthExpenseCents: Long = 0L,
+    val monthIncomeCents: Long = 0L,
+    val monthBalanceCents: Long = 0L,
+    val totalBudgetCents: Long? = null,
+    val categoryBudgets: Map<Long, Long> = emptyMap(),
+    val expenseByCategory: Map<Long, Long> = emptyMap(),
+    val categoryStats: List<CategoryStat> = emptyList(),
+    val dailyTrend: List<DailyAmount> = emptyList(),
+    val searchQuery: String = "",
+    val typeFilter: TransactionType? = null,
+    val statsType: TransactionType = TransactionType.EXPENSE,
+    val totalMonthRecordCount: Int = 0
+)
+
+private data class FilterParams(
+    val month: YearMonth,
+    val searchQuery: String,
+    val typeFilter: TransactionType?,
+    val statsType: TransactionType
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class LedgerViewModel(
+    private val repository: LedgerRepository
+) : ViewModel() {
+
+    private val selectedMonth = MutableStateFlow(YearMonth.now())
+    private val searchQuery = MutableStateFlow("")
+    private val typeFilter = MutableStateFlow<TransactionType?>(null)
+    private val statsType = MutableStateFlow(TransactionType.EXPENSE)
+
+    private val monthTransactions = selectedMonth.flatMapLatest { month ->
+        repository.observeTransactionsForMonth(month)
+    }
+
+    private val monthBudgets = selectedMonth.flatMapLatest { month ->
+        repository.observeBudgetsForMonth(month)
+    }
+
+    private val filterParams = combine(
+        selectedMonth,
+        searchQuery,
+        typeFilter,
+        statsType
+    ) { month, query, filter, sType ->
+        FilterParams(month, query, filter, sType)
+    }
+
+    val uiState: StateFlow<LedgerUiState> = combine(
+        filterParams,
+        repository.observeCategories(),
+        monthTransactions,
+        monthBudgets
+    ) { params, categories, transactions, budgets ->
+        buildUiState(params, categories, transactions, budgets)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = LedgerUiState()
+    )
+
+    init {
+        viewModelScope.launch {
+            repository.ensureDefaultCategories()
+        }
+    }
+
+    private fun buildUiState(
+        params: FilterParams,
+        categories: List<Category>,
+        transactions: List<TransactionWithCategory>,
+        budgets: List<Budget>
+    ): LedgerUiState {
+        val monthExpense = transactions
+            .filter { it.transaction.type == TransactionType.EXPENSE }
+            .sumOf { it.transaction.amountCents }
+        val monthIncome = transactions
+            .filter { it.transaction.type == TransactionType.INCOME }
+            .sumOf { it.transaction.amountCents }
+
+        val query = params.searchQuery.trim()
+        val filtered = transactions.filter { item ->
+            val matchesType = params.typeFilter == null || item.transaction.type == params.typeFilter
+            val matchesQuery = query.isEmpty() ||
+                item.category.name.contains(query, ignoreCase = true) ||
+                item.transaction.note.contains(query, ignoreCase = true)
+            matchesType && matchesQuery
+        }
+
+        val dayGroups = filtered
+            .groupBy { LocalDate.ofEpochDay(it.transaction.dateEpochDay) }
+            .entries
+            .sortedByDescending { it.key }
+            .map { (date, list) ->
+                DayTransactionGroup(
+                    date = date,
+                    items = list,
+                    dayExpenseCents = list.filter { it.transaction.type == TransactionType.EXPENSE }
+                        .sumOf { it.transaction.amountCents },
+                    dayIncomeCents = list.filter { it.transaction.type == TransactionType.INCOME }
+                        .sumOf { it.transaction.amountCents }
+                )
+            }
+
+        val expenseByCategory = transactions
+            .filter { it.transaction.type == TransactionType.EXPENSE }
+            .groupBy { it.category.id }
+            .mapValues { (_, list) -> list.sumOf { it.transaction.amountCents } }
+
+        val statsTransactions = transactions.filter { it.transaction.type == params.statsType }
+        val statsTotal = statsTransactions.sumOf { it.transaction.amountCents }
+        val categoryStats = statsTransactions
+            .groupBy { it.category }
+            .map { (cat, list) ->
+                val sum = list.sumOf { it.transaction.amountCents }
+                CategoryStat(
+                    category = cat,
+                    totalCents = sum,
+                    percentage = if (statsTotal > 0L) sum.toFloat() / statsTotal.toFloat() else 0f,
+                    count = list.size
+                )
+            }
+            .sortedByDescending { it.totalCents }
+
+        val dailyMap = statsTransactions
+            .groupBy { LocalDate.ofEpochDay(it.transaction.dateEpochDay).dayOfMonth }
+            .mapValues { (_, list) -> list.sumOf { it.transaction.amountCents } }
+
+        val dailyTrend = (1..params.month.lengthOfMonth()).map { day ->
+            DailyAmount(dayOfMonth = day, amountCents = dailyMap[day] ?: 0L)
+        }
+
+        val totalBudget = budgets.firstOrNull { it.categoryId == 0L }?.limitCents
+        val categoryBudgets = budgets
+            .filter { it.categoryId > 0L }
+            .associate { it.categoryId to it.limitCents }
+
+        return LedgerUiState(
+            selectedMonth = params.month,
+            categories = categories,
+            filteredDayGroups = dayGroups,
+            monthExpenseCents = monthExpense,
+            monthIncomeCents = monthIncome,
+            monthBalanceCents = monthIncome - monthExpense,
+            totalBudgetCents = totalBudget,
+            categoryBudgets = categoryBudgets,
+            expenseByCategory = expenseByCategory,
+            categoryStats = categoryStats,
+            dailyTrend = dailyTrend,
+            searchQuery = params.searchQuery,
+            typeFilter = params.typeFilter,
+            statsType = params.statsType,
+            totalMonthRecordCount = transactions.size
+        )
+    }
+
+    fun previousMonth() {
+        selectedMonth.value = selectedMonth.value.minusMonths(1)
+    }
+
+    fun nextMonth() {
+        selectedMonth.value = selectedMonth.value.plusMonths(1)
+    }
+
+    fun updateSearchQuery(query: String) {
+        searchQuery.value = query
+    }
+
+    fun updateTypeFilter(filter: TransactionType?) {
+        typeFilter.value = filter
+    }
+
+    fun updateStatsType(type: TransactionType) {
+        statsType.value = type
+    }
+
+    fun saveTransaction(
+        editingTransaction: Transaction?,
+        amountCents: Long,
+        type: TransactionType,
+        categoryId: Long,
+        note: String,
+        date: LocalDate
+    ) {
+        viewModelScope.launch {
+            if (editingTransaction == null) {
+                repository.addTransaction(
+                    Transaction(
+                        amountCents = amountCents,
+                        type = type,
+                        categoryId = categoryId,
+                        note = note.trim(),
+                        dateEpochDay = date.toEpochDay()
+                    )
+                )
+            } else {
+                repository.updateTransaction(
+                    editingTransaction.copy(
+                        amountCents = amountCents,
+                        type = type,
+                        categoryId = categoryId,
+                        note = note.trim(),
+                        dateEpochDay = date.toEpochDay()
+                    )
+                )
+            }
+        }
+    }
+
+    fun deleteTransaction(transaction: Transaction) {
+        viewModelScope.launch {
+            repository.deleteTransaction(transaction)
+        }
+    }
+
+    fun saveBudget(categoryId: Long, limitCents: Long) {
+        viewModelScope.launch {
+            repository.saveBudget(selectedMonth.value, categoryId, limitCents)
+        }
+    }
+
+    fun addCategory(
+        name: String,
+        type: TransactionType,
+        iconKey: String,
+        colorHex: Long
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            repository.addCategory(name, type, iconKey, colorHex)
+        }
+    }
+
+    fun deleteCategory(category: Category, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val deleted = repository.deleteCategoryIfUnused(category)
+            onResult(deleted)
+        }
+    }
+
+    fun generateCsv(onlyCurrentMonth: Boolean, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val records = if (onlyCurrentMonth) {
+                val month = selectedMonth.value
+                val start = month.atDay(1).toEpochDay()
+                val end = month.atEndOfMonth().toEpochDay()
+                repository.getAllTransactionsOnce().filter {
+                    it.transaction.dateEpochDay in start..end
+                }
+            } else {
+                repository.getAllTransactionsOnce()
+            }
+            onReady(CsvExporter.toCsv(records))
+        }
+    }
+
+    fun seedSampleData() {
+        viewModelScope.launch {
+            repository.seedSampleData(selectedMonth.value)
+        }
+    }
+
+    fun clearAllData() {
+        viewModelScope.launch {
+            repository.clearAllTransactionsAndBudgets()
+        }
+    }
+
+    class Factory(private val repository: LedgerRepository) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return LedgerViewModel(repository) as T
+        }
+    }
+}
