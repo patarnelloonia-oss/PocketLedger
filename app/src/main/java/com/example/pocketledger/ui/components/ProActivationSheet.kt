@@ -56,10 +56,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.pocketledger.data.pro.ActivationResult
+import com.example.pocketledger.data.pro.PaymentOrderPollResult
 import com.example.pocketledger.data.pro.ProConfig
 import com.example.pocketledger.data.pro.ProState
 import com.example.pocketledger.data.pro.WechatPaymentInfo
 import com.example.pocketledger.ui.theme.IncomeGreen
+import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -78,6 +80,8 @@ fun ProActivationSheet(
     quotaWarningMessage: String?,
     onDismiss: () -> Unit,
     onFetchWechatPayment: suspend () -> WechatPaymentInfo,
+    onPollPaymentOrder: suspend (orderId: String) -> PaymentOrderPollResult,
+    onAutoUnlocked: (issuedCode: String) -> Unit,
     onActivateCode: (code: String, onResult: (ActivationResult) -> Unit) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -93,7 +97,12 @@ fun ProActivationSheet(
         if (!proState.isPro && step == ProSheetStep.WECHAT_QR) {
             WechatPaymentQrView(
                 onBack = { step = ProSheetStep.MAIN },
-                onFetchWechatPayment = onFetchWechatPayment
+                onFetchWechatPayment = onFetchWechatPayment,
+                onPollPaymentOrder = onPollPaymentOrder,
+                onAutoUnlocked = { issuedCode ->
+                    onAutoUnlocked(issuedCode)
+                    onDismiss()
+                }
             )
             return@ModalBottomSheet
         }
@@ -327,16 +336,51 @@ fun ProActivationSheet(
 @Composable
 private fun WechatPaymentQrView(
     onBack: () -> Unit,
-    onFetchWechatPayment: suspend () -> WechatPaymentInfo
+    onFetchWechatPayment: suspend () -> WechatPaymentInfo,
+    onPollPaymentOrder: suspend (orderId: String) -> PaymentOrderPollResult,
+    onAutoUnlocked: (issuedCode: String) -> Unit
 ) {
     var refreshTrigger by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
     var paymentInfo by remember { mutableStateOf<WechatPaymentInfo?>(null) }
+    var remainingSeconds by remember { mutableIntStateOf(0) }
+    var orderExpired by remember { mutableStateOf(false) }
 
     LaunchedEffect(refreshTrigger) {
         isLoading = true
-        paymentInfo = onFetchWechatPayment()
+        orderExpired = false
+        val info = onFetchWechatPayment()
+        paymentInfo = info
+        remainingSeconds = if (info.expiresAtMillis > System.currentTimeMillis()) {
+            ((info.expiresAtMillis - System.currentTimeMillis()) / 1000L).toInt()
+        } else {
+            0
+        }
         isLoading = false
+    }
+
+    // 每 3 秒自动轮询后端是否已检测到微信收款并自动发卡
+    val activeOrderId = paymentInfo?.orderId
+    LaunchedEffect(activeOrderId, orderExpired) {
+        if (activeOrderId.isNullOrBlank() || orderExpired) return@LaunchedEffect
+        while (true) {
+            delay(3_000L)
+            val poll = onPollPaymentOrder(activeOrderId)
+            when (poll.status) {
+                "paid" -> {
+                    onAutoUnlocked(poll.issuedCode.orEmpty())
+                    return@LaunchedEffect
+                }
+                "expired" -> {
+                    orderExpired = true
+                    remainingSeconds = 0
+                    return@LaunchedEffect
+                }
+                "pending" -> {
+                    remainingSeconds = poll.remainingSeconds
+                }
+            }
+        }
     }
 
     Column(
@@ -347,7 +391,7 @@ private fun WechatPaymentQrView(
             .padding(horizontal = 20.dp)
             .padding(bottom = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -358,7 +402,7 @@ private fun WechatPaymentQrView(
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
             }
             Text(
-                text = "微信收款",
+                text = "微信收款（自动发卡）",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
@@ -368,13 +412,55 @@ private fun WechatPaymentQrView(
         }
 
         val info = paymentInfo
-        if (info != null) {
-            Text(
-                text = info.priceText,
-                style = MaterialTheme.typography.titleMedium,
-                color = WeChatGreen,
-                fontWeight = FontWeight.SemiBold
-            )
+        if (info?.payAmountYuan != null && !orderExpired) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = WeChatGreen.copy(alpha = 0.12f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "请精确付款：¥${info.payAmountYuan}",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = WeChatGreen,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val mins = remainingSeconds / 60
+                    val secs = remainingSeconds % 60
+                    Text(
+                        text = "请勿修改金额，到账后自动发卡解锁 Pro（剩余 %02d:%02d）".format(mins, secs),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        } else if (orderExpired) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "本次付款金额已超时失效，请重新获取后再付款",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                    OutlinedButton(onClick = { refreshTrigger++ }) {
+                        Text("重新获取付款金额")
+                    }
+                }
+            }
         }
 
         Surface(
@@ -385,7 +471,7 @@ private fun WechatPaymentQrView(
         ) {
             Box(
                 modifier = Modifier
-                    .size(250.dp)
+                    .size(240.dp)
                     .padding(14.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -397,7 +483,7 @@ private fun WechatPaymentQrView(
                         ) {
                             CircularProgressIndicator(color = WeChatGreen)
                             Text(
-                                text = "正在获取最新收款码...",
+                                text = "正在生成订单与收款码...",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFF475569)
                             )
@@ -410,7 +496,7 @@ private fun WechatPaymentQrView(
                             contentDescription = "微信收款二维码",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
-                                .size(222.dp)
+                                .size(212.dp)
                                 .clip(RoundedCornerShape(12.dp))
                         )
                     }
@@ -436,6 +522,23 @@ private fun WechatPaymentQrView(
         }
 
         if (info != null) {
+            if (!orderExpired && info.orderId != null && info.qrBitmap != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = WeChatGreen
+                    )
+                    Text(
+                        text = "正在实时监听到账，付款后保持此页面几秒即可自动解锁",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = WeChatGreen
+                    )
+                }
+            }
             Text(
                 text = info.noteText,
                 style = MaterialTheme.typography.bodyMedium,
@@ -449,22 +552,21 @@ private fun WechatPaymentQrView(
                         .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
                 }
                 Text(
-                    text = "收款码更新时间：$timeText（每日定时更新，请截图或使用另一台手机微信扫码）",
+                    text = "收款码更新于 $timeText",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-                    textAlign = TextAlign.Center
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                 )
             }
         }
 
-        Button(
+        OutlinedButton(
             onClick = onBack,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp),
+                .height(46.dp),
             shape = RoundedCornerShape(14.dp)
         ) {
-            Text("我已付款，返回输入激活码")
+            Text("已有激活码？返回手动输入")
         }
     }
 }

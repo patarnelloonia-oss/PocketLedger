@@ -10,6 +10,7 @@ import com.example.pocketledger.data.model.TransactionType
 import com.example.pocketledger.data.model.TransactionWithCategory
 import com.example.pocketledger.data.pro.ActivationResult
 import com.example.pocketledger.data.pro.DeviceCheckState
+import com.example.pocketledger.data.pro.PaymentOrderPollResult
 import com.example.pocketledger.data.pro.ProConfig
 import com.example.pocketledger.data.pro.ProEntitlementManager
 import com.example.pocketledger.data.pro.ProState
@@ -330,6 +331,9 @@ class LedgerViewModel(
 
     suspend fun fetchWechatPaymentInfo(): WechatPaymentInfo =
         proEntitlementManager.fetchWechatPaymentInfo()
+
+    suspend fun pollPaymentOrder(orderId: String): PaymentOrderPollResult =
+        proEntitlementManager.pollPaymentOrder(orderId)
 
     fun deleteTransaction(transaction: Transaction) {
         viewModelScope.launch {

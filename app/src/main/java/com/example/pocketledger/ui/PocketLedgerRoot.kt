@@ -291,6 +291,12 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                 proWarningMessage = null
             },
             onFetchWechatPayment = viewModel::fetchWechatPaymentInfo,
+            onPollPaymentOrder = viewModel::pollPaymentOrder,
+            onAutoUnlocked = { issuedCode ->
+                scope.launch {
+                    snackbarHostState.showSnackbar("付款已到账！自动发卡成功（$issuedCode），已解锁 Pro 无限记账")
+                }
+            },
             onActivateCode = { code, onResult ->
                 viewModel.activateProCode(code) { result ->
                     if (result is ActivationResult.Success) {

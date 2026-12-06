@@ -49,9 +49,20 @@ sealed interface QuotaConsumeResult {
 data class WechatPaymentInfo(
     val hasWechatQr: Boolean = false,
     val qrBitmap: ImageBitmap? = null,
-    val priceText: String = "¥19.9 永久买断无限记账",
-    val noteText: String = "微信扫码付款后，联系管理员获取专属激活码",
+    val priceText: String = "¥19.90 永久买断无限记账",
+    val noteText: String = "请严格按上方精确金额付款，到账后自动解锁 Pro 会员",
     val updatedAtMillis: Long = 0L,
+    val orderId: String? = null,
+    val payAmountYuan: String? = null,
+    val expiresAtMillis: Long = 0L,
+    val errorMessage: String? = null
+)
+
+data class PaymentOrderPollResult(
+    val status: String, // pending | paid | expired | error
+    val issuedCode: String? = null,
+    val plan: String? = null,
+    val remainingSeconds: Int = 0,
     val errorMessage: String? = null
 )
 
@@ -273,26 +284,98 @@ class ProEntitlementManager(context: Context) {
 
             val bitmap = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
             if (bitmap == null) {
-                WechatPaymentInfo(
+                return@withContext WechatPaymentInfo(
                     hasWechatQr = false,
                     priceText = priceText,
                     noteText = noteText,
                     updatedAtMillis = updatedAt,
                     errorMessage = "收款码图片加载失败，请点击刷新重试"
                 )
-            } else {
-                WechatPaymentInfo(
+            }
+
+            // 创建唯一精确金额订单（5 分钟有效，用于到账自动匹配发卡）
+            val orderRes = postJson(
+                "/api/payment/order/create",
+                JSONObject().apply { put("deviceId", getDeviceId()) }
+            )
+            val orderJson = orderRes.json
+            if (!orderRes.isSuccess || orderJson?.optBoolean("ok", false) != true) {
+                return@withContext WechatPaymentInfo(
                     hasWechatQr = true,
                     qrBitmap = bitmap,
                     priceText = priceText,
                     noteText = noteText,
-                    updatedAtMillis = updatedAt
+                    updatedAtMillis = updatedAt,
+                    errorMessage = orderRes.errorMessage ?: "创建收款订单失败，请重试"
                 )
             }
+
+            WechatPaymentInfo(
+                hasWechatQr = true,
+                qrBitmap = bitmap,
+                priceText = priceText,
+                noteText = noteText,
+                updatedAtMillis = updatedAt,
+                orderId = orderJson.optString("orderId", "").takeIf { it.isNotBlank() },
+                payAmountYuan = orderJson.optString("payAmountYuan", "").takeIf { it.isNotBlank() },
+                expiresAtMillis = orderJson.optLong("expiresAt", 0L)
+            )
         }.getOrElse { e ->
             WechatPaymentInfo(
                 errorMessage = "加载收款码失败：${e.localizedMessage ?: "请检查网络后重试"}"
             )
+        }
+    }
+
+    /**
+     * 轮询订单是否已收到微信付款并自动发卡
+     */
+    suspend fun pollPaymentOrder(orderId: String): PaymentOrderPollResult = withContext(Dispatchers.IO) {
+        val baseUrl = ProConfig.LICENSE_SERVER_BASE_URL.trimEnd('/')
+        runCatching {
+            val url = URL("$baseUrl/api/payment/order/status?orderId=$orderId&deviceId=${getDeviceId()}&t=${System.currentTimeMillis()}")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+                .orEmpty()
+            conn.disconnect()
+
+            val json = runCatching { JSONObject(text) }.getOrNull()
+            if (code !in 200..299 || json?.optBoolean("ok", false) != true) {
+                return@withContext PaymentOrderPollResult(
+                    status = "error",
+                    errorMessage = json?.optString("error")?.ifBlank { null } ?: "查询状态失败"
+                )
+            }
+
+            val status = json.optString("status", "pending")
+            val issuedCode = json.optString("issuedCode", "").takeIf { it.isNotBlank() && it != "null" }
+            val plan = json.optString("plan", "永久 Pro 会员").takeIf { it.isNotBlank() && it != "null" }
+            val remaining = json.optInt("remainingSeconds", 0)
+
+            if (status == "paid" && !issuedCode.isNullOrBlank()) {
+                persistProState(
+                    isPro = true,
+                    code = issuedCode,
+                    plan = plan ?: "永久 Pro 会员",
+                    activatedAt = json.optLong("paidAt", System.currentTimeMillis())
+                )
+            }
+
+            PaymentOrderPollResult(
+                status = status,
+                issuedCode = issuedCode,
+                plan = plan,
+                remainingSeconds = remaining
+            )
+        }.getOrElse {
+            PaymentOrderPollResult(status = "error", errorMessage = "网络波动，继续检测中...")
         }
     }
 
