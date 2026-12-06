@@ -2,6 +2,7 @@ package com.example.pocketledger.data.pro
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +15,8 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.time.YearMonth
 import java.util.UUID
 
 data class ProState(
@@ -23,9 +26,21 @@ data class ProState(
     val activatedAtMillis: Long? = null
 )
 
+sealed interface DeviceCheckState {
+    data object Checking : DeviceCheckState
+    data object Verified : DeviceCheckState
+    data class Failed(val message: String) : DeviceCheckState
+}
+
 sealed interface ActivationResult {
     data class Success(val message: String) : ActivationResult
     data class Error(val message: String) : ActivationResult
+}
+
+sealed interface QuotaConsumeResult {
+    data class Allowed(val cloudUsedCount: Int) : QuotaConsumeResult
+    data class QuotaExceeded(val message: String, val cloudUsedCount: Int) : QuotaConsumeResult
+    data class NetworkError(val message: String) : QuotaConsumeResult
 }
 
 class ProEntitlementManager(context: Context) {
@@ -35,22 +50,41 @@ class ProEntitlementManager(context: Context) {
     private val _proState = MutableStateFlow(loadStoredState())
     val proState: StateFlow<ProState> = _proState.asStateFlow()
 
-    fun getDeviceId(): String {
-        val cached = prefs.getString(KEY_DEVICE_ID, null)
-        if (!cached.isNullOrBlank()) return cached
+    private val _deviceCheckState = MutableStateFlow<DeviceCheckState>(DeviceCheckState.Checking)
+    val deviceCheckState: StateFlow<DeviceCheckState> = _deviceCheckState.asStateFlow()
 
+    private val _cloudUsageByMonth = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val cloudUsageByMonth: StateFlow<Map<String, Int>> = _cloudUsageByMonth.asStateFlow()
+
+    /**
+     * 基于 Android 持久化 ANDROID_ID + 硬件信息生成稳定的设备序列号，
+     * 即使卸载重装应用也能保持一致，用于云端防刷额度与自动恢复 Pro 权益。
+     */
+    fun getDeviceId(): String {
         @SuppressLint("HardwareIds")
         val androidId = runCatching {
             Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
         }.getOrNull()
 
-        val generated = if (!androidId.isNullOrBlank() && androidId != "9774d56d682e549c") {
-            "and_$androidId"
-        } else {
-            "uuid_${UUID.randomUUID()}"
+        if (!androidId.isNullOrBlank() && androidId != "9774d56d682e549c") {
+            val raw = "$androidId|${Build.BRAND}|${Build.MODEL}|${Build.DEVICE}"
+            val hash = sha256Hex(raw).take(20).uppercase()
+            val id = "DEV-$hash"
+            prefs.edit().putString(KEY_DEVICE_ID, id).apply()
+            return id
         }
-        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
-        return generated
+
+        val cached = prefs.getString(KEY_DEVICE_ID, null)
+        if (!cached.isNullOrBlank()) return cached
+
+        val fallback = "DEV-${sha256Hex(UUID.randomUUID().toString()).take(20).uppercase()}"
+        prefs.edit().putString(KEY_DEVICE_ID, fallback).apply()
+        return fallback
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun loadStoredState(): ProState {
@@ -66,19 +100,159 @@ class ProEntitlementManager(context: Context) {
         )
     }
 
+    private fun persistProState(isPro: Boolean, code: String?, plan: String?, activatedAt: Long?, signature: String? = null) {
+        val editor = prefs.edit()
+        if (isPro && !code.isNullOrBlank()) {
+            editor.putBoolean(KEY_IS_PRO, true)
+                .putString(KEY_ACTIVATED_CODE, code)
+                .putString(KEY_PLAN_NAME, plan ?: "永久 Pro 会员")
+                .putLong(KEY_ACTIVATED_AT, activatedAt ?: System.currentTimeMillis())
+            if (signature != null) editor.putString(KEY_SIGNATURE, signature)
+        } else {
+            editor.remove(KEY_IS_PRO)
+                .remove(KEY_ACTIVATED_CODE)
+                .remove(KEY_PLAN_NAME)
+                .remove(KEY_ACTIVATED_AT)
+                .remove(KEY_SIGNATURE)
+        }
+        editor.apply()
+
+        _proState.value = ProState(
+            isPro = isPro && !code.isNullOrBlank(),
+            activatedCode = if (isPro) code else null,
+            planName = if (isPro) (plan ?: "永久 Pro 会员") else null,
+            activatedAtMillis = if (isPro) activatedAt else null
+        )
+    }
+
+    /**
+     * 启动时强制联网校验设备序列号与云端当月记账次数
+     */
+    suspend fun checkDeviceOnline(
+        yearMonth: YearMonth,
+        updateGateState: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (updateGateState) {
+            _deviceCheckState.value = DeviceCheckState.Checking
+        }
+
+        val ym = yearMonth.toString()
+        val payload = JSONObject().apply {
+            put("deviceId", getDeviceId())
+            put("yearMonth", ym)
+        }
+
+        val response = postJson("/api/device/check", payload)
+        if (response.isSuccess) {
+            val json = response.json
+            if (json?.optBoolean("ok", false) == true) {
+                val isPro = json.optBoolean("isPro", false)
+                val code = json.optString("activatedCode", "").takeIf { it.isNotBlank() && it != "null" }
+                val plan = json.optString("plan", "").takeIf { it.isNotBlank() && it != "null" }
+                val cloudUsed = json.optInt("cloudUsedCount", 0)
+
+                persistProState(
+                    isPro = isPro,
+                    code = code,
+                    plan = plan,
+                    activatedAt = _proState.value.activatedAtMillis
+                )
+                _cloudUsageByMonth.value = _cloudUsageByMonth.value + (ym to cloudUsed)
+                if (updateGateState) {
+                    _deviceCheckState.value = DeviceCheckState.Verified
+                }
+                return@withContext true
+            }
+        }
+
+        val errMsg = response.errorMessage ?: "无法连接校验服务器，请检查网络后重试"
+        if (updateGateState) {
+            _deviceCheckState.value = DeviceCheckState.Failed(errMsg)
+        }
+        false
+    }
+
+    /**
+     * 非会员新增账单前联网核减云端额度（防止卸载重装或删账刷次数）
+     */
+    suspend fun consumeCloudQuota(yearMonth: YearMonth): QuotaConsumeResult = withContext(Dispatchers.IO) {
+        val ym = yearMonth.toString()
+        val payload = JSONObject().apply {
+            put("deviceId", getDeviceId())
+            put("yearMonth", ym)
+        }
+
+        val response = postJson("/api/device/consume", payload)
+        val json = response.json
+
+        if (response.statusCode == 403 && json != null) {
+            val count = json.optInt("cloudUsedCount", ProConfig.FREE_MONTHLY_TRANSACTION_LIMIT)
+            _cloudUsageByMonth.value = _cloudUsageByMonth.value + (ym to count)
+            val msg = json.optString("error")
+                .takeIf { it.isNotBlank() }
+                ?: "本月免费记账额度（${ProConfig.FREE_MONTHLY_TRANSACTION_LIMIT} 笔）已用完，请激活 Pro 会员"
+            return@withContext QuotaConsumeResult.QuotaExceeded(msg, count)
+        }
+
+        if (response.isSuccess && json?.optBoolean("ok", false) == true && json.optBoolean("allowed", false)) {
+            val count = json.optInt("cloudUsedCount", 0)
+            if (!json.optBoolean("isPro", false)) {
+                _cloudUsageByMonth.value = _cloudUsageByMonth.value + (ym to count)
+            }
+            return@withContext QuotaConsumeResult.Allowed(count)
+        }
+
+        QuotaConsumeResult.NetworkError(
+            response.errorMessage ?: "联网核验额度失败，请检查网络连接后重试"
+        )
+    }
+
     suspend fun activateCode(rawCode: String): ActivationResult = withContext(Dispatchers.IO) {
         val code = rawCode.trim().uppercase()
         if (code.length < 6) {
             return@withContext ActivationResult.Error("请输入完整的激活码")
         }
 
-        val baseUrl = ProConfig.LICENSE_SERVER_BASE_URL.trimEnd('/')
-        if (baseUrl.contains("example.workers.dev")) {
-            return@withContext ActivationResult.Error("尚未配置激活服务器地址，请先部署后端并在 ProConfig.kt 中填入域名")
+        val payload = JSONObject().apply {
+            put("code", code)
+            put("deviceId", getDeviceId())
         }
 
-        runCatching {
-            val url = URL("$baseUrl/api/activate")
+        val response = postJson("/api/activate", payload)
+        val json = response.json
+        if (response.isSuccess && json?.optBoolean("ok", false) == true) {
+            val plan = json.optString("plan", "永久 Pro 会员")
+            val activatedAt = json.optLong("activatedAt", System.currentTimeMillis())
+            val signature = json.optString("signature", "")
+
+            persistProState(
+                isPro = true,
+                code = code,
+                plan = plan,
+                activatedAt = activatedAt,
+                signature = signature
+            )
+            ActivationResult.Success("激活成功！已解锁无限记账权益")
+        } else {
+            val msg = json?.optString("error")?.takeIf { it.isNotBlank() }
+                ?: response.errorMessage
+                ?: "激活失败，请检查激活码是否正确"
+            ActivationResult.Error(msg)
+        }
+    }
+
+    private data class HttpJsonResult(
+        val statusCode: Int,
+        val json: JSONObject?,
+        val errorMessage: String?
+    ) {
+        val isSuccess: Boolean get() = statusCode in 200..299
+    }
+
+    private fun postJson(path: String, payload: JSONObject): HttpJsonResult {
+        val baseUrl = ProConfig.LICENSE_SERVER_BASE_URL.trimEnd('/')
+        return runCatching {
+            val url = URL("$baseUrl$path")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10_000
@@ -88,13 +262,8 @@ class ProEntitlementManager(context: Context) {
                 setRequestProperty("Accept", "application/json")
             }
 
-            val payload = JSONObject().apply {
-                put("code", code)
-                put("deviceId", getDeviceId())
-            }.toString()
-
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload)
+                writer.write(payload.toString())
                 writer.flush()
             }
 
@@ -106,45 +275,14 @@ class ProEntitlementManager(context: Context) {
             conn.disconnect()
 
             val json = runCatching { JSONObject(responseText) }.getOrNull()
-            if (statusCode in 200..299 && json?.optBoolean("ok", false) == true) {
-                val plan = json.optString("plan", "永久 Pro 会员")
-                val activatedAt = json.optLong("activatedAt", System.currentTimeMillis())
-                val signature = json.optString("signature", "")
+            val errMsg = if (statusCode !in 200..299) {
+                json?.optString("error")?.takeIf { it.isNotBlank() } ?: "服务器返回异常（$statusCode）"
+            } else null
 
-                prefs.edit()
-                    .putBoolean(KEY_IS_PRO, true)
-                    .putString(KEY_ACTIVATED_CODE, code)
-                    .putString(KEY_PLAN_NAME, plan)
-                    .putLong(KEY_ACTIVATED_AT, activatedAt)
-                    .putString(KEY_SIGNATURE, signature)
-                    .apply()
-
-                _proState.value = ProState(
-                    isPro = true,
-                    activatedCode = code,
-                    planName = plan,
-                    activatedAtMillis = activatedAt
-                )
-                ActivationResult.Success("激活成功！已解锁无限记账权益")
-            } else {
-                val msg = json?.optString("error")?.takeIf { it.isNotBlank() }
-                    ?: "激活失败（状态码 $statusCode），请检查激活码是否正确"
-                ActivationResult.Error(msg)
-            }
+            HttpJsonResult(statusCode, json, errMsg)
         }.getOrElse { e ->
-            ActivationResult.Error("网络连接失败：${e.localizedMessage ?: "请检查网络后重试"}")
+            HttpJsonResult(-1, null, "网络连接失败：${e.localizedMessage ?: "请检查网络后重试"}")
         }
-    }
-
-    fun clearLocalActivation() {
-        prefs.edit()
-            .remove(KEY_IS_PRO)
-            .remove(KEY_ACTIVATED_CODE)
-            .remove(KEY_PLAN_NAME)
-            .remove(KEY_ACTIVATED_AT)
-            .remove(KEY_SIGNATURE)
-            .apply()
-        _proState.value = ProState()
     }
 
     companion object {

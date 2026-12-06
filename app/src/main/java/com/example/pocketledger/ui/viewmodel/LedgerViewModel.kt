@@ -9,9 +9,11 @@ import com.example.pocketledger.data.model.Transaction
 import com.example.pocketledger.data.model.TransactionType
 import com.example.pocketledger.data.model.TransactionWithCategory
 import com.example.pocketledger.data.pro.ActivationResult
+import com.example.pocketledger.data.pro.DeviceCheckState
 import com.example.pocketledger.data.pro.ProConfig
 import com.example.pocketledger.data.pro.ProEntitlementManager
 import com.example.pocketledger.data.pro.ProState
+import com.example.pocketledger.data.pro.QuotaConsumeResult
 import com.example.pocketledger.data.repository.LedgerRepository
 import com.example.pocketledger.util.CsvExporter
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -60,11 +62,14 @@ data class LedgerUiState(
     val typeFilter: TransactionType? = null,
     val statsType: TransactionType = TransactionType.EXPENSE,
     val totalMonthRecordCount: Int = 0,
+    val cloudMonthUsedCount: Int = 0,
+    val deviceId: String = "",
     val proState: ProState = ProState()
 ) {
     val isPro: Boolean get() = proState.isPro
     val freeMonthlyLimit: Int get() = ProConfig.FREE_MONTHLY_TRANSACTION_LIMIT
-    val remainingFreeQuota: Int get() = (freeMonthlyLimit - totalMonthRecordCount).coerceAtLeast(0)
+    val effectiveMonthUsedCount: Int get() = maxOf(totalMonthRecordCount, cloudMonthUsedCount)
+    val remainingFreeQuota: Int get() = (freeMonthlyLimit - effectiveMonthUsedCount).coerceAtLeast(0)
 }
 
 private data class FilterParams(
@@ -102,23 +107,37 @@ class LedgerViewModel(
         FilterParams(month, query, filter, sType)
     }
 
+    private val proStatusAndUsage = combine(
+        proEntitlementManager.proState,
+        proEntitlementManager.cloudUsageByMonth
+    ) { proState, usageMap -> proState to usageMap }
+
+    val deviceCheckState: StateFlow<DeviceCheckState> = proEntitlementManager.deviceCheckState
+
     val uiState: StateFlow<LedgerUiState> = combine(
         filterParams,
         repository.observeCategories(),
         monthTransactions,
         monthBudgets,
-        proEntitlementManager.proState
-    ) { params, categories, transactions, budgets, proState ->
-        buildUiState(params, categories, transactions, budgets, proState)
+        proStatusAndUsage
+    ) { params, categories, transactions, budgets, (proState, usageMap) ->
+        buildUiState(params, categories, transactions, budgets, proState, usageMap)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = LedgerUiState()
+        initialValue = LedgerUiState(deviceId = proEntitlementManager.getDeviceId())
     )
 
     init {
         viewModelScope.launch {
             repository.ensureDefaultCategories()
+        }
+        verifyDeviceOnStartup()
+    }
+
+    fun verifyDeviceOnStartup() {
+        viewModelScope.launch {
+            proEntitlementManager.checkDeviceOnline(selectedMonth.value, updateGateState = true)
         }
     }
 
@@ -127,7 +146,8 @@ class LedgerViewModel(
         categories: List<Category>,
         transactions: List<TransactionWithCategory>,
         budgets: List<Budget>,
-        proState: ProState
+        proState: ProState,
+        usageMap: Map<String, Int>
     ): LedgerUiState {
         val monthExpense = transactions
             .filter { it.transaction.type == TransactionType.EXPENSE }
@@ -209,16 +229,26 @@ class LedgerViewModel(
             typeFilter = params.typeFilter,
             statsType = params.statsType,
             totalMonthRecordCount = transactions.size,
+            cloudMonthUsedCount = usageMap[params.month.toString()] ?: 0,
+            deviceId = proEntitlementManager.getDeviceId(),
             proState = proState
         )
     }
 
     fun previousMonth() {
-        selectedMonth.value = selectedMonth.value.minusMonths(1)
+        val next = selectedMonth.value.minusMonths(1)
+        selectedMonth.value = next
+        viewModelScope.launch {
+            proEntitlementManager.checkDeviceOnline(next, updateGateState = false)
+        }
     }
 
     fun nextMonth() {
-        selectedMonth.value = selectedMonth.value.plusMonths(1)
+        val next = selectedMonth.value.plusMonths(1)
+        selectedMonth.value = next
+        viewModelScope.launch {
+            proEntitlementManager.checkDeviceOnline(next, updateGateState = false)
+        }
     }
 
     fun updateSearchQuery(query: String) {
@@ -240,7 +270,8 @@ class LedgerViewModel(
         categoryId: Long,
         note: String,
         date: LocalDate,
-        onQuotaExceeded: () -> Unit = {},
+        onQuotaExceeded: (String) -> Unit = {},
+        onNetworkError: (String) -> Unit = {},
         onSaved: () -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -250,10 +281,16 @@ class LedgerViewModel(
                 val isMovingToAnotherMonth = editingTransaction != null &&
                     YearMonth.from(LocalDate.ofEpochDay(editingTransaction.dateEpochDay)) != targetMonth
                 if (editingTransaction == null || isMovingToAnotherMonth) {
-                    val count = repository.countTransactionsInMonth(targetMonth)
-                    if (count >= ProConfig.FREE_MONTHLY_TRANSACTION_LIMIT) {
-                        onQuotaExceeded()
-                        return@launch
+                    when (val result = proEntitlementManager.consumeCloudQuota(targetMonth)) {
+                        is QuotaConsumeResult.Allowed -> Unit
+                        is QuotaConsumeResult.QuotaExceeded -> {
+                            onQuotaExceeded(result.message)
+                            return@launch
+                        }
+                        is QuotaConsumeResult.NetworkError -> {
+                            onNetworkError(result.message)
+                            return@launch
+                        }
                     }
                 }
             }

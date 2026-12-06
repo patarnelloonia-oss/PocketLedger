@@ -9,5 +9,22 @@ CREATE TABLE IF NOT EXISTS license_codes (
   activated_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS devices (
+  device_id TEXT PRIMARY KEY,
+  is_pro INTEGER NOT NULL DEFAULT 0,
+  activated_code TEXT,
+  plan TEXT,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS device_usage (
+  device_id TEXT NOT NULL,
+  year_month TEXT NOT NULL,
+  used_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, year_month)
+);
+
 CREATE INDEX IF NOT EXISTS idx_license_status ON license_codes(status);
 CREATE INDEX IF NOT EXISTS idx_license_created_at ON license_codes(created_at DESC);

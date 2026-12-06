@@ -85,7 +85,7 @@ fun HomeScreen(
         if (!uiState.isPro) {
             item {
                 FreeQuotaBanner(
-                    usedCount = uiState.totalMonthRecordCount,
+                    usedCount = uiState.effectiveMonthUsedCount,
                     limit = uiState.freeMonthlyLimit,
                     onClick = onOpenProSheet,
                     modifier = Modifier.padding(horizontal = 16.dp)

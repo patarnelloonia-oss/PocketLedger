@@ -111,11 +111,18 @@ fun SettingsScreen(
                             text = if (uiState.isPro) {
                                 "无限记账已解锁 · ${uiState.proState.planName ?: "永久会员"}"
                             } else {
-                                "当前免费版（本月已用 ${uiState.totalMonthRecordCount}/${uiState.freeMonthlyLimit} 笔），点此输入激活码"
+                                "当前免费版（本月已用 ${uiState.effectiveMonthUsedCount}/${uiState.freeMonthlyLimit} 笔），点此输入激活码"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                         )
+                        if (uiState.deviceId.isNotBlank()) {
+                            Text(
+                                text = "设备号：${uiState.deviceId}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.65f)
+                            )
+                        }
                     }
                 }
             }

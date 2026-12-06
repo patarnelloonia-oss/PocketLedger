@@ -1,4 +1,5 @@
 const ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const FREE_MONTHLY_LIMIT = 20;
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -48,6 +49,55 @@ function isAdminAuthorized(request, env) {
   return auth === `Bearer ${expected}`;
 }
 
+function isValidYearMonth(ym) {
+  return typeof ym === "string" && /^\d{4}-\d{2}$/.test(ym);
+}
+
+async function upsertAndResolveDevice(env, deviceId) {
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO devices (device_id, is_pro, first_seen_at, last_seen_at)
+     VALUES (?, 0, ?, ?)
+     ON CONFLICT(device_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`
+  )
+    .bind(deviceId, now, now)
+    .run();
+
+  const device = await env.DB.prepare(
+    "SELECT device_id, is_pro, activated_code, plan FROM devices WHERE device_id = ?"
+  )
+    .bind(deviceId)
+    .first();
+
+  // 检查是否有关联激活码被管理员作废
+  if (device?.is_pro && device?.activated_code) {
+    const codeRow = await env.DB.prepare(
+      "SELECT status, plan FROM license_codes WHERE code = ?"
+    )
+      .bind(device.activated_code)
+      .first();
+    if (!codeRow || codeRow.status === "revoked") {
+      await env.DB.prepare(
+        "UPDATE devices SET is_pro = 0, activated_code = NULL, plan = NULL WHERE device_id = ?"
+      )
+        .bind(deviceId)
+        .run();
+      return { isPro: false, activatedCode: null, plan: null };
+    }
+    return {
+      isPro: true,
+      activatedCode: device.activated_code,
+      plan: codeRow.plan || device.plan || "永久 Pro 会员",
+    };
+  }
+
+  return {
+    isPro: Boolean(device?.is_pro),
+    activatedCode: device?.activated_code || null,
+    plan: device?.plan || null,
+  };
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -63,7 +113,106 @@ export default {
         return jsonResponse({ ok: true, service: "pocketledger-license" });
       }
 
-      // 2. 客户端激活接口：POST /api/activate
+      // 2. 启动联网校验设备序列号与当月云端额度：POST /api/device/check
+      if (request.method === "POST" && path === "/api/device/check") {
+        const body = await request.json().catch(() => null);
+        const deviceId = (body?.deviceId || "").trim();
+        const yearMonth = (body?.yearMonth || "").trim();
+
+        if (!deviceId || deviceId.length < 8) {
+          return jsonResponse({ ok: false, error: "无效的设备标识" }, 400);
+        }
+        if (!isValidYearMonth(yearMonth)) {
+          return jsonResponse({ ok: false, error: "无效的月份格式" }, 400);
+        }
+
+        const deviceStatus = await upsertAndResolveDevice(env, deviceId);
+        const usageRow = await env.DB.prepare(
+          "SELECT used_count FROM device_usage WHERE device_id = ? AND year_month = ?"
+        )
+          .bind(deviceId, yearMonth)
+          .first();
+
+        return jsonResponse({
+          ok: true,
+          deviceId,
+          isPro: deviceStatus.isPro,
+          activatedCode: deviceStatus.activatedCode,
+          plan: deviceStatus.plan,
+          yearMonth,
+          cloudUsedCount: Number(usageRow?.used_count || 0),
+          freeMonthlyLimit: FREE_MONTHLY_LIMIT,
+        });
+      }
+
+      // 3. 记账扣减云端月度额度（防卸载重装/删账刷次数）：POST /api/device/consume
+      if (request.method === "POST" && path === "/api/device/consume") {
+        const body = await request.json().catch(() => null);
+        const deviceId = (body?.deviceId || "").trim();
+        const yearMonth = (body?.yearMonth || "").trim();
+
+        if (!deviceId || deviceId.length < 8 || !isValidYearMonth(yearMonth)) {
+          return jsonResponse({ ok: false, error: "参数无效" }, 400);
+        }
+
+        const deviceStatus = await upsertAndResolveDevice(env, deviceId);
+        if (deviceStatus.isPro) {
+          return jsonResponse({
+            ok: true,
+            allowed: true,
+            isPro: true,
+            cloudUsedCount: 0,
+            freeMonthlyLimit: FREE_MONTHLY_LIMIT,
+          });
+        }
+
+        const now = Date.now();
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO device_usage (device_id, year_month, used_count, updated_at)
+           VALUES (?, ?, 0, ?)`
+        )
+          .bind(deviceId, yearMonth, now)
+          .run();
+
+        const incRes = await env.DB.prepare(
+          `UPDATE device_usage
+           SET used_count = used_count + 1, updated_at = ?
+           WHERE device_id = ? AND year_month = ? AND used_count < ?`
+        )
+          .bind(now, deviceId, yearMonth, FREE_MONTHLY_LIMIT)
+          .run();
+
+        const usageRow = await env.DB.prepare(
+          "SELECT used_count FROM device_usage WHERE device_id = ? AND year_month = ?"
+        )
+          .bind(deviceId, yearMonth)
+          .first();
+        const currentCount = Number(usageRow?.used_count || 0);
+
+        if (!incRes.meta?.changes) {
+          return jsonResponse(
+            {
+              ok: false,
+              allowed: false,
+              isPro: false,
+              cloudUsedCount: currentCount,
+              freeMonthlyLimit: FREE_MONTHLY_LIMIT,
+              error: `该设备 ${yearMonth} 月免费记账额度（${FREE_MONTHLY_LIMIT} 笔）已用完，请激活 Pro 会员`,
+            },
+            403
+          );
+        }
+
+        return jsonResponse({
+          ok: true,
+          allowed: true,
+          isPro: false,
+          cloudUsedCount: currentCount,
+          freeMonthlyLimit: FREE_MONTHLY_LIMIT,
+        });
+      }
+
+      // 4. 客户端激活接口（严格一次性核销并永久绑定设备）：POST /api/activate
       if (request.method === "POST" && path === "/api/activate") {
         const body = await request.json().catch(() => null);
         const code = (body?.code || "").trim().toUpperCase();
@@ -107,6 +256,18 @@ export default {
           );
         }
 
+        await env.DB.prepare(
+          `INSERT INTO devices (device_id, is_pro, activated_code, plan, first_seen_at, last_seen_at)
+           VALUES (?, 1, ?, ?, ?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET
+             is_pro = 1,
+             activated_code = excluded.activated_code,
+             plan = excluded.plan,
+             last_seen_at = excluded.last_seen_at`
+        )
+          .bind(deviceId, code, row.plan, now, now)
+          .run();
+
         const signature = await signPayload(
           env.SIGNING_SECRET,
           `${code}|${deviceId}|${row.plan}|${now}`
@@ -121,7 +282,7 @@ export default {
         });
       }
 
-      // 3. 客户端复验接口：POST /api/verify
+      // 5. 客户端复验接口：POST /api/verify
       if (request.method === "POST" && path === "/api/verify") {
         const body = await request.json().catch(() => null);
         const code = (body?.code || "").trim().toUpperCase();
@@ -146,7 +307,7 @@ export default {
         return jsonResponse({ ok: true, valid, plan: row.plan });
       }
 
-      // 4. 管理员批量生成激活码：POST /api/admin/generate
+      // 6. 管理员批量生成激活码：POST /api/admin/generate
       if (request.method === "POST" && path === "/api/admin/generate") {
         if (!isAdminAuthorized(request, env)) {
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
@@ -180,7 +341,7 @@ export default {
         });
       }
 
-      // 5. 管理员查看激活码列表：GET /api/admin/list
+      // 7. 管理员查看激活码列表：GET /api/admin/list
       if (request.method === "GET" && path === "/api/admin/list") {
         if (!isAdminAuthorized(request, env)) {
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
@@ -196,7 +357,7 @@ export default {
         return jsonResponse({ ok: true, items: results });
       }
 
-      // 6. 管理员作废激活码（如用户退款）：POST /api/admin/revoke
+      // 8. 管理员作废激活码（同时取消对应设备 Pro 权益）：POST /api/admin/revoke
       if (request.method === "POST" && path === "/api/admin/revoke") {
         if (!isAdminAuthorized(request, env)) {
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
@@ -210,6 +371,12 @@ export default {
 
         const res = await env.DB.prepare(
           "UPDATE license_codes SET status = 'revoked' WHERE code = ?"
+        )
+          .bind(code)
+          .run();
+
+        await env.DB.prepare(
+          "UPDATE devices SET is_pro = 0, activated_code = NULL, plan = NULL WHERE activated_code = ?"
         )
           .bind(code)
           .run();
