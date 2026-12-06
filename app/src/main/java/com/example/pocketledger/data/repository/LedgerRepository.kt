@@ -35,6 +35,12 @@ class LedgerRepository(private val db: AppDatabase) {
         transactionDao.insert(transaction)
     }
 
+    suspend fun countTransactionsInMonth(yearMonth: YearMonth): Int {
+        val start = yearMonth.atDay(1).toEpochDay()
+        val end = yearMonth.atEndOfMonth().toEpochDay()
+        return transactionDao.countByDateRange(start, end)
+    }
+
     suspend fun updateTransaction(transaction: Transaction) {
         transactionDao.update(transaction)
     }

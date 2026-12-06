@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -55,6 +56,7 @@ fun HomeScreen(
     onSearchQueryChange: (String) -> Unit,
     onTypeFilterChange: (TransactionType?) -> Unit,
     onEditTransaction: (TransactionWithCategory) -> Unit,
+    onOpenProSheet: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -78,6 +80,17 @@ fun HomeScreen(
                 totalBudgetCents = uiState.totalBudgetCents,
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
+        }
+
+        if (!uiState.isPro) {
+            item {
+                FreeQuotaBanner(
+                    usedCount = uiState.totalMonthRecordCount,
+                    limit = uiState.freeMonthlyLimit,
+                    onClick = onOpenProSheet,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
+            }
         }
 
         item {
@@ -371,6 +384,64 @@ private fun TransactionRow(
             style = MaterialTheme.typography.titleMedium,
             color = if (isExpense) ExpenseRed else IncomeGreen
         )
+    }
+}
+
+@Composable
+private fun FreeQuotaBanner(
+    usedCount: Int,
+    limit: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val reachedLimit = usedCount >= limit
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = if (reachedLimit) {
+            MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+        } else {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WorkspacePremium,
+                    contentDescription = null,
+                    tint = if (reachedLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = if (reachedLimit) {
+                        "本月免费记账已达 $limit 笔上限"
+                    } else {
+                        "本月免费记账：已用 $usedCount / $limit 笔"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (reachedLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onPrimaryContainer,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Text(
+                text = "升级无限",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (reachedLimit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 

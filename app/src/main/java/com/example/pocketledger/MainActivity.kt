@@ -18,7 +18,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             PocketLedgerTheme {
                 val vm: LedgerViewModel = viewModel(
-                    factory = LedgerViewModel.Factory(app.repository)
+                    factory = LedgerViewModel.Factory(app.repository, app.proEntitlementManager)
                 )
                 PocketLedgerRoot(viewModel = vm)
             }

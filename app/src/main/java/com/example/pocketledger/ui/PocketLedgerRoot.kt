@@ -32,6 +32,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.pocketledger.data.model.TransactionWithCategory
+import com.example.pocketledger.data.pro.ActivationResult
+import com.example.pocketledger.ui.components.ProActivationSheet
 import com.example.pocketledger.ui.components.TransactionEditorSheet
 import com.example.pocketledger.ui.screens.BudgetScreen
 import com.example.pocketledger.ui.screens.HomeScreen
@@ -60,6 +62,8 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
     var currentTab by remember { mutableStateOf(LedgerTab.HOME) }
     var showEditorSheet by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<TransactionWithCategory?>(null) }
+    var showProSheet by remember { mutableStateOf(false) }
+    var proWarningMessage by remember { mutableStateOf<String?>(null) }
     var pendingCsvContent by remember { mutableStateOf<String?>(null) }
 
     val createCsvLauncher = rememberLauncherForActivityResult(
@@ -138,6 +142,10 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                     onEditTransaction = { item ->
                         editingItem = item
                         showEditorSheet = true
+                    },
+                    onOpenProSheet = {
+                        proWarningMessage = null
+                        showProSheet = true
                     }
                 )
 
@@ -190,6 +198,10 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                             }
                         }
                     },
+                    onOpenProSheet = {
+                        proWarningMessage = null
+                        showProSheet = true
+                    },
                     onClearAllData = {
                         viewModel.clearAllData()
                         scope.launch { snackbarHostState.showSnackbar("已清空所有账单与预算") }
@@ -208,11 +220,47 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                 editingItem = null
             },
             onSave = { editingTx, amountCents, type, categoryId, note, date ->
-                viewModel.saveTransaction(editingTx, amountCents, type, categoryId, note, date)
+                viewModel.saveTransaction(
+                    editingTransaction = editingTx,
+                    amountCents = amountCents,
+                    type = type,
+                    categoryId = categoryId,
+                    note = note,
+                    date = date,
+                    onQuotaExceeded = {
+                        showEditorSheet = false
+                        editingItem = null
+                        proWarningMessage = "非会员每月最多记 ${uiState.freeMonthlyLimit} 笔账，输入激活码升级 Pro 即可无限记账。"
+                        showProSheet = true
+                    },
+                    onSaved = {
+                        showEditorSheet = false
+                        editingItem = null
+                    }
+                )
             },
             onDelete = { tx ->
                 viewModel.deleteTransaction(tx)
                 scope.launch { snackbarHostState.showSnackbar("账单已删除") }
+            }
+        )
+    }
+
+    if (showProSheet) {
+        ProActivationSheet(
+            proState = uiState.proState,
+            quotaWarningMessage = proWarningMessage,
+            onDismiss = {
+                showProSheet = false
+                proWarningMessage = null
+            },
+            onActivateCode = { code, onResult ->
+                viewModel.activateProCode(code) { result ->
+                    if (result is ActivationResult.Success) {
+                        scope.launch { snackbarHostState.showSnackbar(result.message) }
+                    }
+                    onResult(result)
+                }
             }
         )
     }

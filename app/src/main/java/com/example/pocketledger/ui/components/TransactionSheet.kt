@@ -280,7 +280,6 @@ fun TransactionEditorSheet(
                         noteText,
                         selectedDate
                     )
-                    onDismiss()
                 },
                 modifier = Modifier
                     .fillMaxWidth()

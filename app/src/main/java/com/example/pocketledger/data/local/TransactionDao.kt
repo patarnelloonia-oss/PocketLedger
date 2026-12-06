@@ -33,6 +33,9 @@ interface TransactionDao {
     @Query("SELECT COUNT(*) FROM transactions WHERE categoryId = :categoryId")
     suspend fun countByCategory(categoryId: Long): Int
 
+    @Query("SELECT COUNT(*) FROM transactions WHERE dateEpochDay BETWEEN :startEpochDay AND :endEpochDay")
+    suspend fun countByDateRange(startEpochDay: Long, endEpochDay: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(transaction: LedgerTransaction): Long
 

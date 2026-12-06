@@ -8,6 +8,10 @@ import com.example.pocketledger.data.model.Category
 import com.example.pocketledger.data.model.Transaction
 import com.example.pocketledger.data.model.TransactionType
 import com.example.pocketledger.data.model.TransactionWithCategory
+import com.example.pocketledger.data.pro.ActivationResult
+import com.example.pocketledger.data.pro.ProConfig
+import com.example.pocketledger.data.pro.ProEntitlementManager
+import com.example.pocketledger.data.pro.ProState
 import com.example.pocketledger.data.repository.LedgerRepository
 import com.example.pocketledger.util.CsvExporter
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -55,8 +59,13 @@ data class LedgerUiState(
     val searchQuery: String = "",
     val typeFilter: TransactionType? = null,
     val statsType: TransactionType = TransactionType.EXPENSE,
-    val totalMonthRecordCount: Int = 0
-)
+    val totalMonthRecordCount: Int = 0,
+    val proState: ProState = ProState()
+) {
+    val isPro: Boolean get() = proState.isPro
+    val freeMonthlyLimit: Int get() = ProConfig.FREE_MONTHLY_TRANSACTION_LIMIT
+    val remainingFreeQuota: Int get() = (freeMonthlyLimit - totalMonthRecordCount).coerceAtLeast(0)
+}
 
 private data class FilterParams(
     val month: YearMonth,
@@ -67,7 +76,8 @@ private data class FilterParams(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LedgerViewModel(
-    private val repository: LedgerRepository
+    private val repository: LedgerRepository,
+    private val proEntitlementManager: ProEntitlementManager
 ) : ViewModel() {
 
     private val selectedMonth = MutableStateFlow(YearMonth.now())
@@ -96,9 +106,10 @@ class LedgerViewModel(
         filterParams,
         repository.observeCategories(),
         monthTransactions,
-        monthBudgets
-    ) { params, categories, transactions, budgets ->
-        buildUiState(params, categories, transactions, budgets)
+        monthBudgets,
+        proEntitlementManager.proState
+    ) { params, categories, transactions, budgets, proState ->
+        buildUiState(params, categories, transactions, budgets, proState)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -115,7 +126,8 @@ class LedgerViewModel(
         params: FilterParams,
         categories: List<Category>,
         transactions: List<TransactionWithCategory>,
-        budgets: List<Budget>
+        budgets: List<Budget>,
+        proState: ProState
     ): LedgerUiState {
         val monthExpense = transactions
             .filter { it.transaction.type == TransactionType.EXPENSE }
@@ -196,7 +208,8 @@ class LedgerViewModel(
             searchQuery = params.searchQuery,
             typeFilter = params.typeFilter,
             statsType = params.statsType,
-            totalMonthRecordCount = transactions.size
+            totalMonthRecordCount = transactions.size,
+            proState = proState
         )
     }
 
@@ -226,9 +239,25 @@ class LedgerViewModel(
         type: TransactionType,
         categoryId: Long,
         note: String,
-        date: LocalDate
+        date: LocalDate,
+        onQuotaExceeded: () -> Unit = {},
+        onSaved: () -> Unit = {}
     ) {
         viewModelScope.launch {
+            val targetMonth = YearMonth.from(date)
+            val isPro = proEntitlementManager.proState.value.isPro
+            if (!isPro) {
+                val isMovingToAnotherMonth = editingTransaction != null &&
+                    YearMonth.from(LocalDate.ofEpochDay(editingTransaction.dateEpochDay)) != targetMonth
+                if (editingTransaction == null || isMovingToAnotherMonth) {
+                    val count = repository.countTransactionsInMonth(targetMonth)
+                    if (count >= ProConfig.FREE_MONTHLY_TRANSACTION_LIMIT) {
+                        onQuotaExceeded()
+                        return@launch
+                    }
+                }
+            }
+
             if (editingTransaction == null) {
                 repository.addTransaction(
                     Transaction(
@@ -250,6 +279,14 @@ class LedgerViewModel(
                     )
                 )
             }
+            onSaved()
+        }
+    }
+
+    fun activateProCode(code: String, onResult: (ActivationResult) -> Unit) {
+        viewModelScope.launch {
+            val result = proEntitlementManager.activateCode(code)
+            onResult(result)
         }
     }
 
@@ -306,10 +343,13 @@ class LedgerViewModel(
         }
     }
 
-    class Factory(private val repository: LedgerRepository) : ViewModelProvider.Factory {
+    class Factory(
+        private val repository: LedgerRepository,
+        private val proEntitlementManager: ProEntitlementManager
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return LedgerViewModel(repository) as T
+            return LedgerViewModel(repository, proEntitlementManager) as T
         }
     }
 }

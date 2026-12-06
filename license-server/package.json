@@ -1,0 +1,14 @@
+{
+  "name": "pocketledger-license-server",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init:remote": "wrangler d1 execute pocketledger_licenses --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute pocketledger_licenses --local --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^3.90.0"
+  }
+}
