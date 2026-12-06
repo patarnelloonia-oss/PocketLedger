@@ -23,7 +23,7 @@ PocketLedger/
     ├── data/
     │   ├── model/                     # Category, Transaction, Budget, TransactionWithCategory
     │   ├── local/                     # AppDatabase, DAOs, Converters
-    │   └── repository/                # LedgerRepository（含预设分类与演示数据）
+    │   └── repository/                # LedgerRepository（含预设分类）
     ├── util/                          # FormatUtils, CsvExporter
     └── ui/
         ├── theme/                     # Material 3 色彩与排版
@@ -39,4 +39,3 @@ PocketLedger/
 2. 等待 Gradle Sync 自动下载依赖并初始化 Gradle Wrapper。
 3. 连接 Android 真机（Android 8.0 / API 26 及以上）或启动模拟器，点击 **Run** 即可运行。
 4. 如需打包安装包，可在 Android Studio 菜单选择 **Build → Build Bundle(s) / APK(s) → Build APK(s)**。
-5. 首次打开后，可在明细页空状态或「设置 → 生成当月演示账单」中一键填充测试数据体验图表与预算功能。

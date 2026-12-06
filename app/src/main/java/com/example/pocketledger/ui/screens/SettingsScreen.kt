@@ -27,7 +27,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -62,7 +61,6 @@ fun SettingsScreen(
     onExportAllCsv: () -> Unit,
     onAddCategory: (name: String, type: TransactionType, iconKey: String, colorHex: Long) -> Unit,
     onDeleteCategory: (Category) -> Unit,
-    onSeedSampleData: () -> Unit,
     onClearAllData: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -183,13 +181,6 @@ fun SettingsScreen(
                 tonalElevation = 1.dp
             ) {
                 Column {
-                    SettingsActionRow(
-                        icon = Icons.Rounded.PlaylistAdd,
-                        title = "生成当月演示账单",
-                        subtitle = "快速插入示例收支与预算以便体验统计功能",
-                        onClick = onSeedSampleData
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                     SettingsActionRow(
                         icon = Icons.Rounded.DeleteOutline,
                         title = "清空所有账单与预算",

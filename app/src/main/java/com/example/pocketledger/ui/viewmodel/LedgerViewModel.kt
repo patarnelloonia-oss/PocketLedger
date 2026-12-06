@@ -300,12 +300,6 @@ class LedgerViewModel(
         }
     }
 
-    fun seedSampleData() {
-        viewModelScope.launch {
-            repository.seedSampleData(selectedMonth.value)
-        }
-    }
-
     fun clearAllData() {
         viewModelScope.launch {
             repository.clearAllTransactionsAndBudgets()

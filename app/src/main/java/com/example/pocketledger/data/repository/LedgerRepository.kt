@@ -7,7 +7,6 @@ import com.example.pocketledger.data.model.Transaction
 import com.example.pocketledger.data.model.TransactionType
 import com.example.pocketledger.data.model.TransactionWithCategory
 import kotlinx.coroutines.flow.Flow
-import java.time.LocalDate
 import java.time.YearMonth
 
 class LedgerRepository(private val db: AppDatabase) {
@@ -92,33 +91,5 @@ class LedgerRepository(private val db: AppDatabase) {
     suspend fun clearAllTransactionsAndBudgets() {
         transactionDao.deleteAll()
         budgetDao.deleteAll()
-    }
-
-    suspend fun seedSampleData(yearMonth: YearMonth) {
-        ensureDefaultCategories()
-        val categories = categoryDao.getAllOnce()
-        val byName = categories.associateBy { "${it.type.name}:${it.name}" }
-        fun catId(type: TransactionType, name: String): Long =
-            byName["${type.name}:$name"]?.id
-                ?: categories.first { it.type == type }.id
-
-        val today = LocalDate.now()
-        val maxDay = if (YearMonth.from(today) == yearMonth) today.dayOfMonth else yearMonth.lengthOfMonth()
-        fun day(d: Int): Long = yearMonth.atDay(d.coerceIn(1, maxDay)).toEpochDay()
-
-        val samples = listOf(
-            Transaction(amountCents = 1250000, type = TransactionType.INCOME, categoryId = catId(TransactionType.INCOME, "工资"), note = "月度薪资到账", dateEpochDay = day(1)),
-            Transaction(amountCents = 240000, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "居住"), note = "本月房租与物业", dateEpochDay = day(2)),
-            Transaction(amountCents = 3850, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "餐饮"), note = "工作日午餐", dateEpochDay = day(3)),
-            Transaction(amountCents = 1200, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "交通"), note = "地铁通勤充值", dateEpochDay = day(3)),
-            Transaction(amountCents = 29900, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "购物"), note = "日用品与秋装", dateEpochDay = day(4)),
-            Transaction(amountCents = 8600, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "餐饮"), note = "朋友聚餐火锅", dateEpochDay = day(5)),
-            Transaction(amountCents = 15800, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "娱乐"), note = "电影票与咖啡", dateEpochDay = day(5)),
-            Transaction(amountCents = 65000, type = TransactionType.INCOME, categoryId = catId(TransactionType.INCOME, "理财"), note = "基金分红收益", dateEpochDay = day(6)),
-            Transaction(amountCents = 4200, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "餐饮"), note = "咖啡与简餐", dateEpochDay = day(6)),
-            Transaction(amountCents = 12800, type = TransactionType.EXPENSE, categoryId = catId(TransactionType.EXPENSE, "日用"), note = "超市生鲜采购", dateEpochDay = day(6))
-        )
-        transactionDao.insertAll(samples)
-        saveBudget(yearMonth, 0L, 450000L) // 默认月度总预算 ¥4,500
     }
 }

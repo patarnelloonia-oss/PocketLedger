@@ -29,7 +29,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,7 +43,6 @@ import com.example.pocketledger.ui.components.CategoryBadge
 import com.example.pocketledger.ui.components.MonthSelector
 import com.example.pocketledger.ui.theme.ExpenseRed
 import com.example.pocketledger.ui.theme.IncomeGreen
-import com.example.pocketledger.ui.theme.WarningAmber
 import com.example.pocketledger.ui.viewmodel.DayTransactionGroup
 import com.example.pocketledger.ui.viewmodel.LedgerUiState
 import com.example.pocketledger.util.FormatUtils
@@ -57,7 +55,6 @@ fun HomeScreen(
     onSearchQueryChange: (String) -> Unit,
     onTypeFilterChange: (TransactionType?) -> Unit,
     onEditTransaction: (TransactionWithCategory) -> Unit,
-    onSeedSampleData: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -97,7 +94,6 @@ fun HomeScreen(
             item {
                 EmptyLedgerPlaceholder(
                     hasAnyRecordsInMonth = uiState.totalMonthRecordCount > 0,
-                    onSeedSampleData = onSeedSampleData,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp)
                 )
             }
@@ -381,7 +377,6 @@ private fun TransactionRow(
 @Composable
 private fun EmptyLedgerPlaceholder(
     hasAnyRecordsInMonth: Boolean,
-    onSeedSampleData: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -407,10 +402,5 @@ private fun EmptyLedgerPlaceholder(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
         )
-        if (!hasAnyRecordsInMonth) {
-            TextButton(onClick = onSeedSampleData) {
-                Text("生成演示账单体验图表")
-            }
-        }
     }
 }

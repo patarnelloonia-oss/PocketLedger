@@ -138,10 +138,6 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                     onEditTransaction = { item ->
                         editingItem = item
                         showEditorSheet = true
-                    },
-                    onSeedSampleData = {
-                        viewModel.seedSampleData()
-                        scope.launch { snackbarHostState.showSnackbar("已生成本月演示账单与预算") }
                     }
                 )
 
@@ -193,10 +189,6 @@ fun PocketLedgerRoot(viewModel: LedgerViewModel) {
                                 )
                             }
                         }
-                    },
-                    onSeedSampleData = {
-                        viewModel.seedSampleData()
-                        scope.launch { snackbarHostState.showSnackbar("已生成当月演示账单") }
                     },
                     onClearAllData = {
                         viewModel.clearAllData()
