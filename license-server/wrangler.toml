@@ -2,7 +2,11 @@ name = "pocketledger-license"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
+routes = [
+  { pattern = "api.qingjizhang.cc.cd", custom_domain = true }
+]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "pocketledger_licenses"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "4b5e9ce4-84b4-4f34-97aa-46dc14607625"

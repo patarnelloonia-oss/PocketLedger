@@ -12,3 +12,4 @@ captures/
 *.keystore
 license-server/node_modules/
 license-server/.wrangler/
+license-server/.admin-secret.txt
