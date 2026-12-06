@@ -58,14 +58,14 @@ const val LICENSE_SERVER_BASE_URL = "https://pocketledger-license.你的账号.w
 
 ## 2. 批量生成激活码（导入发卡网 / 爱发电）
 
-部署完成后，用 PowerShell 或 `curl` 调用管理员接口一次生成 50 个激活码（默认每个激活码最多绑定 2 台设备，换机不丢权益）：
+部署完成后，用 PowerShell 或 `curl` 调用管理员接口一次生成 50 个激活码（每个激活码严格一次性使用，核销后即失效）：
 
 ```powershell
 $headers = @{
   "Authorization" = "Bearer 你设置的ADMIN_SECRET"
   "Content-Type"  = "application/json"
 }
-$body = '{"count": 50, "maxDevices": 2, "plan": "永久 Pro 会员", "note": "爱发电第一批"}'
+$body = '{"count": 50, "plan": "永久 Pro 会员", "note": "爱发电第一批"}'
 $res = Invoke-RestMethod -Method Post -Uri "https://你的域名/api/admin/generate" -Headers $headers -Body $body
 $res.plainText
 ```

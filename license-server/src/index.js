@@ -82,50 +82,41 @@ export default {
         if (!row) {
           return jsonResponse({ ok: false, error: "激活码不存在，请核对后重试" }, 404);
         }
-        if (row.status !== "active") {
+        if (row.status === "revoked") {
           return jsonResponse({ ok: false, error: "该激活码已被停用或退款作废" }, 403);
         }
-
-        let devices = [];
-        try {
-          devices = JSON.parse(row.bound_devices || "[]");
-          if (!Array.isArray(devices)) devices = [];
-        } catch {
-          devices = [];
+        if (row.status === "used" || row.activated_at != null) {
+          return jsonResponse(
+            { ok: false, error: "该激活码已被使用，每个激活码仅限激活一次" },
+            409
+          );
         }
 
         const now = Date.now();
-        const alreadyBound = devices.includes(deviceId);
+        const devices = [deviceId];
+        const updateRes = await env.DB.prepare(
+          "UPDATE license_codes SET status = 'used', bound_devices = ?, activated_at = ? WHERE code = ? AND status = 'active' AND activated_at IS NULL"
+        )
+          .bind(JSON.stringify(devices), now, code)
+          .run();
 
-        if (!alreadyBound) {
-          if (devices.length >= row.max_devices) {
-            return jsonResponse(
-              {
-                ok: false,
-                error: `该激活码已达到最大绑定设备数（${row.max_devices} 台）`,
-              },
-              409
-            );
-          }
-          devices.push(deviceId);
-          await env.DB.prepare(
-            "UPDATE license_codes SET bound_devices = ?, activated_at = COALESCE(activated_at, ?) WHERE code = ?"
-          )
-            .bind(JSON.stringify(devices), now, code)
-            .run();
+        if (!updateRes.meta?.changes) {
+          return jsonResponse(
+            { ok: false, error: "该激活码已被使用，每个激活码仅限激活一次" },
+            409
+          );
         }
 
-        const activatedAt = row.activated_at || now;
         const signature = await signPayload(
           env.SIGNING_SECRET,
-          `${code}|${deviceId}|${row.plan}|${activatedAt}`
+          `${code}|${deviceId}|${row.plan}|${now}`
         );
 
         return jsonResponse({
           ok: true,
           code,
           plan: row.plan,
-          activatedAt,
+          activatedAt: now,
           signature,
         });
       }
@@ -146,7 +137,7 @@ export default {
           .bind(code)
           .first();
 
-        if (!row || row.status !== "active") {
+        if (!row || row.status === "revoked") {
           return jsonResponse({ ok: false, valid: false }, 200);
         }
 
@@ -163,7 +154,7 @@ export default {
 
         const body = await request.json().catch(() => ({}));
         const count = Math.min(Math.max(Number(body?.count || 10), 1), 500);
-        const maxDevices = Math.min(Math.max(Number(body?.maxDevices || 2), 1), 10);
+        const maxDevices = 1;
         const plan = String(body?.plan || "永久 Pro 会员").slice(0, 32);
         const note = String(body?.note || "").slice(0, 100);
         const now = Date.now();

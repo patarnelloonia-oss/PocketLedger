@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS license_codes (
   code TEXT PRIMARY KEY,
   plan TEXT NOT NULL DEFAULT '永久 Pro 会员',
-  max_devices INTEGER NOT NULL DEFAULT 2,
+  max_devices INTEGER NOT NULL DEFAULT 1,
   bound_devices TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active',
   note TEXT NOT NULL DEFAULT '',
